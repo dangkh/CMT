@@ -1,18 +1,18 @@
-"""Print dataset/Tree presets as shell variables for scripts/*.sh.
+"""Print the dataset presets as shell variables for scripts/*.sh.
 
-    eval "$(python -m bt4rec.cli.config CDs)"   # -> DS, HIST, TREE_DIR, EVAL_FILE, ...
+    eval "$(python -m bt4rec.cli.config CDs)"   # -> DS, HIST, EVAL_FILE, CAND_FILE, HOW2_DIR_DEFAULT, ...
 """
 from __future__ import annotations
 
 import argparse
 import shlex
 
-from bt4rec.config import load_dataset_config, load_tree_config
+from bt4rec.config import load_dataset_config
 
 DATASET_VARS = {
-    "DS": "dataset", "HIST": "history_size", "WINDOW": "window_size", "TREE_DEFAULT": "tree_dir",
+    "DS": "dataset", "HIST": "history_size", "WINDOW": "window_size",
     "PROTOCOL_DIR": "protocol_dir", "EVAL_FILE": "eval_users", "TRAIN_IDS_DEFAULT": "train_users",
-    "CAND_FILE": "candidate_file", "PRECOMP_DIR": "precomputed_dir", "HOW2_DIR_DEFAULT": "how_v2_dir",
+    "CAND_FILE": "candidate_file", "HOW2_DIR_DEFAULT": "how_v2_dir",
 }
 
 
@@ -22,8 +22,6 @@ def main(argv=None) -> None:
     a = p.parse_args(argv)
     cfg = load_dataset_config(a.dataset)
     lines = [f"{var}={shlex.quote(str(cfg[key]))}" for var, key in DATASET_VARS.items() if key in cfg]
-    for key, value in load_tree_config().items():
-        lines.append(f"TREECFG_{key.upper()}={shlex.quote(str(value).lower() if isinstance(value, bool) else str(value))}")
     print("\n".join(lines))
 
 

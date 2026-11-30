@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bt4rec"
-version = "0.2.0"
-description = "CoMemTree / BT4Rec: collaborative reverse behavior tree for LLM sequential recommendation"
+version = "0.3.0"
+description = "CoMemTree: collaborative behaviour memory for LLM sequential recommendation"
 requires-python = ">=3.10"
 dependencies = ["numpy", "scikit-learn", "tqdm", "pyyaml"]
 

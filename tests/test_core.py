@@ -1,4 +1,4 @@
-"""Fast unit tests (CPU only, no LLM). Run: python -m pytest tests  (or python -m unittest)."""
+"""Fast unit tests (CPU only, no LLM). Run: python -m unittest tests.test_core"""
 from __future__ import annotations
 
 import json
@@ -8,83 +8,9 @@ from pathlib import Path
 
 import numpy as np
 
-from bt4rec import taxonomy as tx
 from bt4rec.behavior.windows import chunk_windows
 from bt4rec.eval.metrics import metrics_from_ranks, paired_bootstrap
 from bt4rec.ranking.parse import sanitize_ranking
-from bt4rec.tree.assign import CompatibilityIndex, nearest_compatible_state, relabel_by_cosine
-from bt4rec.tree.builder import (
-    accumulate_contexts,
-    build_context_records,
-    build_reverse_tree,
-    build_user_sequences,
-    validate_tree_structure,
-)
-from bt4rec.tree.query import latest_accepted_state_suffix
-
-
-class TaxonomyTest(unittest.TestCase):
-    def test_punctuation_insensitive(self):
-        self.assertEqual(tx.normalize_scope("same collection/series"), "same series")
-        self.assertEqual(tx.normalize_scope("Same-Collection Series"), "same series")
-        self.assertEqual(tx.normalize_mechanism("cross-category exploration"), "cross category exploration")
-        self.assertEqual(tx.normalize_mechanism("Persistence."), "persistence")
-        self.assertEqual(tx.normalize_direction("Deepening"), "deepen")
-
-    def test_cluster_text_same_for_builder_and_inference(self):
-        # Before the refactor the builder kept '/' -> different embedded text at test time.
-        raw = {"mechanism": "Collection Expansion", "scope": "same collection/series",
-               "direction": "deepen", "trajectory_signature": "  moves  deeper "}
-        alias = dict(raw, scope="same collection series", trajectory_signature=None,
-                     behavior_signature="moves deeper")
-        text = tx.choose_cluster_text(raw, "structured_combined")
-        self.assertEqual(text, "mechanism=collection expansion; scope=same series; "
-                               "direction=deepen; trajectory=moves deeper")
-        self.assertEqual(text, tx.choose_cluster_text(alias, "structured_combined"))
-
-    def test_normalize_choice(self):
-        self.assertEqual(tx.normalize_choice("cross category exploration", tx.MECHANISMS, "mechanism"),
-                         "cross-category exploration")
-        with self.assertRaises(ValueError):
-            tx.normalize_choice("teleportation", tx.MECHANISMS, "mechanism")
-
-
-class AssignTest(unittest.TestCase):
-    def test_acceptance_rules(self):
-        scores = np.array([0.9, 0.89, 0.2, 0.95])
-        a = nearest_compatible_state(scores, [0, 1, 2], 0.55, 0.02)
-        self.assertEqual((a.best_index, a.second_index), (0, 1))
-        self.assertFalse(a.accepted)
-        self.assertEqual(a.reasons, ["low_margin"])
-        b = nearest_compatible_state(scores, [2], 0.55, 0.02)  # single-state bucket: no margin
-        self.assertEqual(b.reasons, ["low_similarity"])
-        c = nearest_compatible_state(scores, [0, 3], 0.55, 0.02)
-        self.assertTrue(c.accepted)
-        self.assertEqual(c.best_index, 3)
-
-    def test_compatibility_index(self):
-        rows = [{"behavior_bucket_key": ["persistence"]}, {"behavior_bucket_key": ["Shifting"]},
-                {"behavior_bucket_key": ["persistence"]}]
-        idx = CompatibilityIndex(rows, "constrained", "mechanism")
-        self.assertEqual(idx.candidates({"mechanism": "Persistence"}), ([0, 2], True))
-        self.assertEqual(idx.candidates({"mechanism": "unknown"}), ([0, 1, 2], False))
-        g = CompatibilityIndex(rows, "global", "mechanism")
-        self.assertEqual(g.candidates({"mechanism": "unknown"}), ([0, 1, 2], True))
-
-    def test_relabel_matches_test_time_rule(self):
-        rng = np.random.default_rng(0)
-        emb = rng.normal(size=(30, 8)).astype(np.float32)
-        emb /= np.linalg.norm(emb, axis=1, keepdims=True)
-        centers = rng.normal(size=(4, 8)).astype(np.float32)
-        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
-        meta = {0: {"behavior_bucket_key": ["a"]}, 1: {"behavior_bucket_key": ["a"]},
-                2: {"behavior_bucket_key": ["b"]}, 3: {"behavior_bucket_key": ["b"]}}
-        mems = [{"mechanism": "a" if i % 2 else "b"} for i in range(30)]
-        labels = relabel_by_cosine(mems, emb, centers, meta, "constrained", "mechanism")
-        idx = CompatibilityIndex([meta[i] for i in range(4)], "constrained", "mechanism")
-        for i, m in enumerate(mems):
-            cand, _ = idx.candidates(m)
-            self.assertEqual(labels[i], nearest_compatible_state(emb[i] @ centers.T, cand, -1, -1).best_index)
 
 
 class WindowTest(unittest.TestCase):
@@ -92,42 +18,6 @@ class WindowTest(unittest.TestCase):
         valid = [(i, {"item_id": str(i)}) for i in range(8)]
         wins = chunk_windows("u", valid, 3)
         self.assertEqual([w.positions for w in wins], [[0, 1, 2], [3, 4, 5], [5, 6, 7]])
-
-
-def _toy_tree(collapse: bool):
-    # memories: 4 users, each A,B,B,C with all assignments accepted
-    mems, idx_to_state = [], {}
-    for u in range(4):
-        for t, s in enumerate(["A", "B", "B", "C"]):
-            idx_to_state[len(mems)] = s
-            mems.append({"user_id": f"u{u}", "window_index": t, "_row_idx": len(mems),
-                         "memory_id": f"m{len(mems)}"})
-    seqs = build_user_sequences(mems, idx_to_state, collapse_consecutive=collapse)
-    stats = accumulate_contexts(seqs, max_order=3, max_evidence=2, seed=0)
-    rows = [{"state_id": s, "canonical_text": s, "mechanism": "m", "scope": "s", "direction": "d"}
-            for s in "ABC"]
-    recs = build_context_records(stats, rows, "user_normalized", 5.0, 2, 2, 0.05, True, 0)
-    tree = build_reverse_tree(recs)
-    validate_tree_structure(tree, recs)
-    return tree
-
-
-class TreeTest(unittest.TestCase):
-    def test_suffix_respects_rejections_and_collapse(self):
-        maps = [{"state_id": "A", "assignment_accepted": True},
-                {"state_id": "X", "assignment_accepted": False},
-                {"state_id": "B", "assignment_accepted": True},
-                {"state_id": "B", "assignment_accepted": True}]
-        self.assertEqual(latest_accepted_state_suffix(maps), ["B", "B"])
-        self.assertEqual(latest_accepted_state_suffix(maps, collapse_consecutive=True), ["B"])
-
-    def test_tree_counts(self):
-        tree = _toy_tree(collapse=False)
-        node_b = tree["nodes"][tree["nodes"]["ROOT"]["children"]["B"]]
-        self.assertEqual(node_b["occurrence_next_counts"], {"B": 4, "C": 4})
-        tree_c = _toy_tree(collapse=True)
-        node_b = tree_c["nodes"][tree_c["nodes"]["ROOT"]["children"]["B"]]
-        self.assertEqual(node_b["occurrence_next_counts"], {"C": 4})  # no self-transitions
 
 
 class RankingAndMetricsTest(unittest.TestCase):
@@ -161,40 +51,30 @@ class ConfigTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / "configs" / "datasets"
         for p in root.glob("*.yaml"):
             cfg = yaml.safe_load(p.read_text())
-            for key in ("dataset", "history_size", "tree_dir"):
+            for key in ("dataset", "history_size", "window_size", "eval_users", "candidate_file", "how_v2_dir"):
                 self.assertIn(key, cfg, p.name)
 
 
-class ModePromptTest(unittest.TestCase):
-    """Section 2 (WHAT) / section 3 (HOW) of every ranking condition."""
-
-    def _item(self):
+class PromptTest(unittest.TestCase):
+    def test_native_and_tree_prompts(self):
+        from bt4rec.ranking.prompts import build_rank_prompt, ordered_shortlist_prompt
         c = [{"item_id": f"i{k}", "title": f"T{k}", "category": "Pop"} for k in range(4)]
         latest = {"recommendation_behavior": "Prefers jazz albums", "semantic_focus": ["jazz"]}
-        how = lambda tag: {"mechanism": "deepening", "scope": "same creator",  # noqa: E731
-                           "trajectory_signature": f"how-{tag}"}
-        return {"history_items": c[:2], "candidate_items": c, "latest_behavior": latest,
-                "recent3_behaviors": [latest, latest],
-                "hows": {k: how(k) for k in ("latest_how", "tree")}}
-
-    def test_sections(self):
-        from bt4rec.inference.constants import AB_MODES
-        from bt4rec.ranking.modes import mode_prompt, requested_modes
-        item = self._item()
-        expect = {  # mode -> (WHAT shown, HOW tag shown)
-            "native": (False, None), "latest_what_only": (True, None),
-            "latest_how_only": (False, "latest_how"), "tree": (True, "tree"), "tree_v2": (True, "tree"),
-        }
-        self.assertEqual(set(expect), set(AB_MODES))
-        for mode, (what, how) in expect.items():
-            p = mode_prompt(mode, item)
-            self.assertEqual("Prefers jazz albums" in p, what, mode)
-            for tag in item["hows"]:
-                self.assertEqual(f"how-{tag}" in p, tag == how, (mode, tag))
-            self.assertEqual("RECENT OBSERVED BEHAVIORS" in p, mode == "tree_v2", mode)
+        how = {"latest_choices": ['#2 "T1": continues the genre thread of #1 "T0" (latest)']}
+        native = build_rank_prompt(history_items=c[:2], candidate_items=c, latest_behavior=None,
+                                   predicted_transition=None)
+        self.assertNotIn("Prefers jazz albums", native)
+        self.assertIn("Candidate input order is RANDOM", native)
+        for template in ("hist", "paper"):
+            p = ordered_shortlist_prompt(c[:2], c[:3], latest, how, template)
+            self.assertIn("Prefers jazz albums", p)
+            self.assertIn("LISTED BEST FIRST", p)
+            self.assertIn("continues the genre thread", p)
+            self.assertNotIn("Candidate input order is RANDOM", p)
             self.assertEqual(p.count("OUTPUT REQUIREMENTS"), 1)
-        with self.assertRaises(ValueError):
-            requested_modes("tree,tree_stay")
+            self.assertIn("[C03]", p)
+            self.assertNotIn("[C04]", p)
+        self.assertIn("PRIMARY evidence", ordered_shortlist_prompt(c[:2], c[:3], latest, how, "hist"))
 
 
 class CostTest(unittest.TestCase):
@@ -214,12 +94,8 @@ class CostTest(unittest.TestCase):
         self.assertAlmostEqual(s["end_to_end_per_eval_user"]["llm_calls"], 2.0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class HowV2Test(unittest.TestCase):
-    """HOW v2 extraction parsing, CoMemTree v2 scoring and the run_v2 prompts / ranking loop (no LLM)."""
+    """HOW v2 extraction parsing, tree scoring and the ranking loop (no LLM)."""
 
     def test_record_fields_merge_code_facts(self):
         from bt4rec.behavior import how_v2 as H
@@ -248,7 +124,7 @@ class HowV2Test(unittest.TestCase):
         self.assertEqual(H.steps_of({"thread_steps": [1]}), [1])  # caches built before the rename
 
     def test_state_tree_backoff(self):
-        from bt4rec.tree.comemtree_v2 import StateTree
+        from bt4rec.tree.comemtree import StateTree
         t = StateTree(3, 2)
         for _ in range(10):
             t.add([0], 1)
@@ -265,7 +141,7 @@ class HowV2Test(unittest.TestCase):
 
         from bt4rec.behavior import how_v2 as H
         from bt4rec.behavior.windows import make_train_windows
-        from bt4rec.cli import run_v2, score_tree_v2
+        from bt4rec.cli import run, score_tree
         from bt4rec.ranking.parse import sanitize_ranking
         from tests.fixtures.synthetic import FakeRanker, write_dataset
 
@@ -310,22 +186,27 @@ class HowV2Test(unittest.TestCase):
                 (pre / "train_shared.jsonl").write_text("\n".join(json.dumps(r) for r in train_rows))
                 (pre / "test_shared.jsonl").write_text("\n".join(json.dumps(r) for r in test_rows))
 
-                score_tree_v2.main(["--dataset", "CDs", "--ks", "2,3", "--max-order", "2"])
-                scores = json.loads(Path("results/how_v2_scores_CDs.json").read_text())
+                score_tree.main(["--dataset", "CDs", "--ks", "2,3", "--max-order", "2"])
+                scores = json.loads(Path("results/tree_scores_CDs.json").read_text())
                 self.assertEqual(set(scores["users"]), set(users))
                 self.assertEqual(len(scores["users"][users[0]]["tree"]), 20)
 
-                run_v2.RANKER_FACTORY = lambda a: FakeRanker(parse_fn=parse)
-                modes = "how2,how2_latest,how2_global,how2_tree"
-                run_v2.main(["--dataset", "CDs", "--modes", modes, "--run-dir", "r", "--max-users", "10"])
+                run.RANKER_FACTORY = lambda a: FakeRanker(parse_fn=parse)
+                run.main(["--dataset", "CDs", "--modes", "native,tree", "--run-dir", "r", "--max-users", "10"])
                 rows = [json.loads(x) for x in Path("r/rankings.jsonl").read_text().splitlines()]
                 self.assertEqual(len(rows), 10)
                 for r in rows:
-                    self.assertEqual(len(r["rankings"]["how2_tree"]["ranked_item_ids"]), 20)
-                    self.assertEqual(len(r["shortlists"]["how2_tree"]), 10)
+                    self.assertEqual(len(r["rankings"]["tree"]["ranked_item_ids"]), 20)
+                    self.assertEqual(len(r["rankings"]["native"]["ranked_item_ids"]), 20)
+                    self.assertEqual(len(r["tree_shortlist"]), 10)
                 prompt = Path("r/prompt_example.txt").read_text()
                 self.assertIn("LISTED BEST FIRST", prompt)
-                self.assertTrue(json.loads(Path("r/summary.json").read_text())["metrics"]["how2_tree"])
+                summary = json.loads(Path("r/summary.json").read_text())
+                self.assertTrue(summary["metrics"]["tree"] and summary["paired_bootstrap_tree_vs_native"])
             finally:
-                run_v2.RANKER_FACTORY = None
+                run.RANKER_FACTORY = None
                 os.chdir(old)
+
+
+if __name__ == "__main__":
+    unittest.main()

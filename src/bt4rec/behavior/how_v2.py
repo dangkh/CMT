@@ -1,8 +1,8 @@
-"""HOW v2: window HOW as the continuation of the user's earlier choices (precompute --behavior-domain how_v2).
+"""HOW v2: window HOW as the continuation of the user's earlier choices (used by bt4rec.cli.precompute).
 
 HOW of a window = how each of its (3) items relates to the user's EARLIER choices: which aspects
 (series, creator, platform, genre, ...) it continues from which earlier items, and which new aspect it opens.
-  * Windows are the same non-overlapping 3-item train windows as HOW v1 (one Gemma call per window); the
+  * Windows are non-overlapping 3-item train windows (one Gemma call per window); the
     prompt describes ONLY the window but sees the preceding (capped) train history as reference, so a
     return to an old interest is visible inside the window's own HOW.
   * Aspects that item metadata gives are detected by CODE (bt4rec.guidance.attrs) and given to Gemma as
@@ -13,7 +13,7 @@ HOW of a window = how each of its (3) items relates to the user's EARLIER choice
                             user's own history numbers and titles)
       trajectory_signature  content-free canonical string, e.g.
                             "continues platform (recent), series (earlier); opens item type (complementary)"
-                            + mechanism / scope / direction on the HOW v1 taxonomy.
+                            + mechanism / scope / direction labels (kept for compatibility).
 No held-out item is ever read: windows come from TRAIN history only.
 Older caches name the personal view ``thread_steps``; ``steps_of`` reads both.
 The window prompt and the ranker-side wording ("continues the genre thread of #3 ...") are kept verbatim

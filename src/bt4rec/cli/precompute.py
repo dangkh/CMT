@@ -1,22 +1,18 @@
-"""Unified CoMemTree behaviour precompute (train-only windows, no validation).
+"""HOW v2 behaviour memories (train-only windows, no validation; one Gemma call per window).
 
-Replaces precompute_behavior.py (``--backend gemma``) and
-precompute_train_test_shared_qwen.py (``--backend qwen``). Both backends share
-windowing, caching and record packing; only the prompt, the LLM loader and the
-validation/retry policy differ (see bt4rec/behavior/gemma.py and qwen.py).
+The last --history-size train items of every user are cut into non-overlapping windows of --window-size items;
+each window is described by Gemma-3-4B-it (bt4rec.behavior.how_v2), with the user's earlier history shown as
+reference. The held-out test item is never read.
 
-Outputs (same schema as before):
-    precomputed/<dataset>[/qwen]/train_shared.jsonl   window-level memory for the Tree
-    precomputed/<dataset>[/qwen]/test_shared.jsonl    user-level memory for inference
+Outputs (default <output-dir> = how_v2_dir of configs/datasets/<dataset>.yaml):
+    <output-dir>/train_shared.jsonl   one memory per window (states and the collaborative tree)
+    <output-dir>/test_shared.jsonl    the memories of each user (ranking)
+    <output-dir>/shared_windows.cache.jsonl   resumable cache (written after every batch)
 
-HOW v2 (--behavior-domain how_v2, see bt4rec/behavior/how_v2.py) keeps the same windows and adds
-``how_steps`` to every memory; write it to its own folder, e.g. precomputed/<dataset>_how_v2.
 --shard i/n splits the pending windows over n parallel jobs; a last run without --shard merges them.
 
-Example:
-    python -m bt4rec.cli.precompute --backend qwen --dataset CDs \
-        --user-ids-file data/CDs/protocol/eval_users_1000.json --history-size 20 --plan-only
-    python -m bt4rec.cli.precompute --dataset CDs --behavior-domain how_v2 --output-dir precomputed/CDs_how_v2
+    python -m bt4rec.cli.precompute --dataset CDs --plan-only
+    python -m bt4rec.cli.precompute --dataset CDs
 """
 import argparse
 import json
@@ -24,7 +20,7 @@ from pathlib import Path
 
 from tqdm.auto import tqdm
 
-from bt4rec.behavior import gemma, qwen
+from bt4rec.behavior import gemma
 from bt4rec.behavior.records import to_test_row, to_train_record
 from bt4rec.behavior.windows import (
     Window,
@@ -36,18 +32,12 @@ from bt4rec.behavior.windows import (
     window_key,
 )
 from bt4rec.common.io import load_json, write_jsonl_atomic
-
-BACKENDS = {"gemma": gemma, "qwen": qwen}
+from bt4rec.config import load_dataset_config
 
 
 def parse_args(argv=None) -> argparse.Namespace:
-    pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--backend", choices=sorted(BACKENDS), default="gemma")
-    known, _ = pre.parse_known_args(argv)
-    be = BACKENDS[known.backend]
+    be = gemma
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--backend", choices=sorted(BACKENDS), default="gemma",
-                   help="behaviour extraction LLM: gemma (Gemma-3-4B-it, default) or qwen (Qwen2.5-7B-Instruct)")
     p.add_argument("--dataset", help="Dataset name, e.g. CDs, Video_Games, Books, ML")
     p.add_argument("--data-root", default="data", help="Root folder containing dataset subfolders")
     p.add_argument("--data-dir", help="Optional direct dataset folder; alternative to --dataset")
@@ -58,33 +48,24 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--user-ids-file", help="Common protocol user list for both outputs; auto-uses protocol/eval_users_1000.json if available")
     p.add_argument("--number-of-users", type=int, default=0, help="Select first N users for BOTH outputs; 0 = all")
     p.add_argument("--output-root", default="precomputed", help="Root for automatically named output files")
-    p.add_argument("--output-dir", help="Optional output folder override")
-    p.add_argument("--existing-train", help="Old training memories (optional; auto-detect known filenames if omitted)")
-    p.add_argument("--no-auto-existing-train", action="store_true", help="Disable auto-discovery of old training memories")
+    p.add_argument("--output-dir", help="Default: how_v2_dir of configs/datasets/<dataset>.yaml")
+    p.add_argument("--existing-train", help="Optional earlier cache of the same prompt to reuse")
     p.add_argument("--cache-output", help="Durable incremental cache; auto-detected on restart")
     p.add_argument("--train-output", help="Optional output override (default: <output-dir>/train_shared.jsonl)")
     p.add_argument("--test-output", help="Optional output override (default: <output-dir>/test_shared.jsonl)")
     p.add_argument("--history-size", type=int, default=20, help="0 = unlimited; cap raw items BEFORE metadata filtering")
     p.add_argument("--window-size", type=int, default=3)
-    p.add_argument("--behavior-domain", choices=["generic", "how_v2"], default="generic",
-                   help="gemma only. generic = HOW v1 (mechanism / scope / direction of the 3-item window); "
-                        "how_v2 = HOW v2 (bt4rec.behavior.how_v2: which earlier choices each window item "
-                        "continues and what it opens; the earlier history is shown as reference). "
-                        "Use a separate --output-dir per domain.")
     p.add_argument("--shard", default="",
                    help="i/n: infer only the pending windows with md5(window key) %% n == i into "
                         "<cache>.shard<i>of<n>.jsonl and stop (run n shards in parallel). A final run WITHOUT "
                         "--shard reads every shard cache in the output dir and writes train/test.")
     p.add_argument("--recent-behaviors", type=int, default=5)
     p.add_argument("--plan-only", action="store_true", help="Audit input and cache reuse; no LLM/GPU needed")
-    p.add_argument("--max-attempts", type=int, default=be.DEFAULTS["max_attempts"],
-                   help="Qwen only: retry malformed/invalid extractions")
+    p.add_argument("--max-attempts", type=int, default=be.DEFAULTS["max_attempts"], help=argparse.SUPPRESS)
     p.add_argument("--overwrite", action="store_true", help="Atomically replace existing finished train/test outputs")
     p.add_argument("--model-name", default=be.DEFAULTS["model_name"])
-    p.add_argument("--max-seq-length", type=int, default=None,
-                   help="default: backend default (gemma 2048); 3072 for --behavior-domain how_v2")
-    p.add_argument("--max-new-tokens", type=int, default=None,
-                   help="default: backend default (gemma 256); 1024 for --behavior-domain how_v2")
+    p.add_argument("--max-seq-length", type=int, default=be.DEFAULTS["max_seq_length"])
+    p.add_argument("--max-new-tokens", type=int, default=be.DEFAULTS["max_new_tokens"])
     p.add_argument("--llm-batch-size", type=int, default=be.DEFAULTS["llm_batch_size"])
     p.add_argument("--load-in-4bit", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16"], default="auto")
@@ -108,7 +89,12 @@ def resolve_paths(args: argparse.Namespace, be) -> None:
     args.data_dir = str(data_dir)
     args.sequences = args.sequences or str(data_dir / args.sequences_file)
     args.items = args.items or str(data_dir / args.items_file)
-    output_dir = Path(args.output_dir) if args.output_dir else Path(args.output_root) / dataset / be.OUTPUT_SUBDIR
+    if not args.output_dir:
+        try:
+            args.output_dir = load_dataset_config(dataset).get("how_v2_dir")
+        except ValueError:
+            args.output_dir = None
+    output_dir = Path(args.output_dir) if args.output_dir else Path(args.output_root) / f"{dataset}_how_v2"
     args.output_dir = str(output_dir)
     args.train_output = args.train_output or str(output_dir / "train_shared.jsonl")
     args.test_output = args.test_output or str(output_dir / "test_shared.jsonl")
@@ -120,14 +106,6 @@ def resolve_paths(args: argparse.Namespace, be) -> None:
         if protocol_users.is_file():
             args.user_ids_file = str(protocol_users)
             print(f"[AUTO] Using protocol user IDs: {protocol_users}", flush=True)
-
-    if not args.existing_train and not args.no_auto_existing_train:
-        # Auto-detect only known legacy names; never assume that arbitrary JSONL is reusable.
-        for candidate in (output_dir / name for name in be.LEGACY_TRAIN_NAMES):
-            if candidate.is_file():
-                args.existing_train = str(candidate)
-                print(f"[AUTO] Found previous train cache: {candidate}", flush=True)
-                break
 
     for field in ("sequences", "items"):
         if not Path(getattr(args, field)).is_file():
@@ -158,16 +136,8 @@ def verify_train_cache_metadata(path: str | None, args) -> None:
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    be = BACKENDS[args.backend]
-    if args.behavior_domain != "generic":
-        if not hasattr(be, "set_domain"):
-            raise ValueError("--behavior-domain is only implemented for the gemma backend")
-        be.set_domain(args.behavior_domain)
-    how2 = args.behavior_domain == "how_v2"
-    if args.max_seq_length is None:
-        args.max_seq_length = 3072 if how2 else be.DEFAULTS["max_seq_length"]
-    if args.max_new_tokens is None:
-        args.max_new_tokens = 1024 if how2 else be.DEFAULTS["max_new_tokens"]
+    be = gemma
+    args.backend = "gemma"
     print(f"[PROMPT] behaviour extraction prompt version = {be.PROMPT_VERSION}", flush=True)
     resolve_paths(args, be)
     shard = None
@@ -249,18 +219,17 @@ def main(argv=None) -> None:
         train_by_user[uid] = train_windows
         test_by_user[uid] = train_windows  # identical history/windows, no validation
 
-    if how2:
-        # Each window's prompt shows the user's earlier (capped, titled) train items as reference.
-        from bt4rec.behavior import how_v2
-        from bt4rec.behavior.windows import valid_history
-        ctx = {}
-        for uid in users:
-            tr = as_ids(sequences[uid].get("train"))
-            first = max(0, len(tr) - args.history_size) if args.history_size > 0 else 0
-            ctx[uid] = valid_history(items, tr, first, len(tr))
-        how_v2.configure(items, args.dataset, ctx)
-        print(f"[HOW v2] kind={how_v2.kind_of(args.dataset)} aspects={list(how_v2.ASPECTS[how_v2.kind_of(args.dataset)])}",
-              flush=True)
+    # Each window's prompt shows the user's earlier (capped, titled) train items as reference.
+    from bt4rec.behavior import how_v2
+    from bt4rec.behavior.windows import valid_history
+    ctx = {}
+    for uid in users:
+        tr = as_ids(sequences[uid].get("train"))
+        first = max(0, len(tr) - args.history_size) if args.history_size > 0 else 0
+        ctx[uid] = valid_history(items, tr, first, len(tr))
+    how_v2.configure(items, args.dataset, ctx)
+    print(f"[HOW v2] kind={how_v2.kind_of(args.dataset)} aspects={list(how_v2.ASPECTS[how_v2.kind_of(args.dataset)])}",
+          flush=True)
 
     if ignored_validation_items:
         print(f"[WARN] Ignoring {ignored_validation_items} validation interactions present in input; this protocol uses train only.", flush=True)

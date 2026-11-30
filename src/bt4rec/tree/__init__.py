@@ -1,1 +1,1 @@
-"""Tree building (memories -> KMeans states -> reverse suffix tree) and test-time querying."""
+"""Behaviour states, collaborative state tree and candidate scoring (comemtree)."""

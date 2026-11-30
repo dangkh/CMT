@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python}"
 export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
-# Dataset + Tree presets from configs/*.yaml -> DS, HIST, TREE_DEFAULT, EVAL_FILE, CAND_FILE, ...
+# Dataset presets from configs/datasets/<dataset>.yaml -> DS, HIST, WINDOW, EVAL_FILE, CAND_FILE, HOW2_DIR_DEFAULT
 eval "$("$PYTHON" -m bt4rec.cli.config "${1:-CDs}")"
 DATA_ROOT="${DATA_ROOT:-data}"
 SEED="${SEED:-42}"

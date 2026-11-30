@@ -8,8 +8,6 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from tqdm.auto import tqdm
 
-from bt4rec.inference.constants import RANK_PROMPT_VERSION, SCHEMA_VERSION
-
 
 def load_json(path: str | Path) -> Any:
     with open(path, "r", encoding="utf-8") as f:
@@ -51,14 +49,17 @@ def read_jsonl(path: str | Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def processed_users_from_jsonl(path: str | Path) -> set[str]:
+def processed_users_from_jsonl(path: str | Path, schema_version: Optional[str] = None,
+                               rank_prompt_version: Optional[str] = None) -> set[str]:
+    """Users already written to a rankings.jsonl (optionally only rows of the given schema / prompt)."""
+    path = Path(path)
+    if not path.is_file():
+        return set()
     out: set[str] = set()
     for row in read_jsonl(path):
-        if (
-            row.get("schema_version") == SCHEMA_VERSION
-            and row.get("rank_prompt_version") == RANK_PROMPT_VERSION
-            and row.get("user_id") is not None
-        ):
+        if ((schema_version is None or row.get("schema_version") == schema_version)
+                and (rank_prompt_version is None or row.get("rank_prompt_version") == rank_prompt_version)
+                and row.get("user_id") is not None):
             out.add(str(row["user_id"]))
     return out
 

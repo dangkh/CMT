@@ -1,3 +1,3 @@
-"""BT4Rec / CoMemTree: collaborative reverse behaviour Tree for LLM sequential recommendation."""
+"""CoMemTree: collaborative behaviour memory for LLM sequential recommendation."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

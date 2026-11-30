@@ -1,229 +1,25 @@
-"""Gemma 3 behaviour-extraction backend (prompt v2 taxonomy)."""
+"""Gemma-3-4B-it extraction of the HOW v2 behaviour memories (one call per 3-item window).
+
+The window prompt and the parsing of the answer are in bt4rec.behavior.how_v2; this module loads the model,
+batches the windows, checkpoints every batch to a cache file and reads caches back.
+"""
 import json
 import os
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List
 
 from tqdm.auto import tqdm
 
 from bt4rec.behavior import how_v2 as _how_v2
-from bt4rec.behavior.parsing import enforce_structural_consistency, parse_json_response
+from bt4rec.behavior import records as _records
+from bt4rec.behavior.parsing import enforce_structural_consistency
 from bt4rec.behavior.records import SCHEMA_TRAIN
-from bt4rec.behavior.windows import Window, cache_key, make_prompt_summary
+from bt4rec.behavior.windows import Window, cache_key
 
-PROMPT_VERSION = "dual_view_discriminative_behavior_v2_taxonomy"
-BASE_PROMPT_VERSION = PROMPT_VERSION
-
-# --behavior-domain: generic = HOW v1 (dual view, mechanism / scope / direction of the 3-item window);
-# how_v2 = HOW v2 (bt4rec.behavior.how_v2: the window's continuation of the user's earlier choices).
-DOMAIN = "generic"
-DOMAIN_VERSIONS = {"generic": "", "how_v2": "_how_v2"}
-# Same prompt under the name it had while the experiments ran; such caches are read as HOW v2.
-LEGACY_VERSIONS = {"how_v2": ("_threads_v1",)}
-
-
-def set_domain(domain: str) -> None:
-    global DOMAIN, PROMPT_VERSION
-    if domain not in DOMAIN_VERSIONS:
-        raise ValueError(f"Unknown behavior domain {domain!r}; choose from {sorted(DOMAIN_VERSIONS)}")
-    DOMAIN = domain
-    PROMPT_VERSION = BASE_PROMPT_VERSION + DOMAIN_VERSIONS[domain]
-
-
-def build_behavior_extraction_prompt(
-    interaction_summary: List[Dict[str, Any]]
-) -> str:
-    """
-    Create TWO complementary behavior views from the SAME observed window:
-
-    1) recommendation_behavior / semantic_focus:
-       content-aware and discriminative enough to help downstream item ranking.
-
-    2) trajectory_signature + mechanism/scope/direction:
-       domain-agnostic abstraction used for cross-user clustering and Tree learning.
-
-    IMPORTANT: this stage only sees OBSERVED interactions. It never sees a future
-    test/ground-truth item, so there is no oracle leakage.
-    """
-    return f"""You are creating a behavioral memory from a SHORT OBSERVED purchase window.
-
-OBSERVED INTERACTIONS:
-{json.dumps(interaction_summary, indent=2, ensure_ascii=False)}
-
-Produce TWO COMPLEMENTARY representations.
-
-A) RECOMMENDATION BEHAVIOR — semantic and discriminative
-Describe the concrete preference represented by this observed window.
-Preserve useful evidence when supported, such as:
-- genre/subgenre or product subcategory;
-- style, mood, theme, or use case;
-- soundtrack / film / game orientation;
-- regional or cultural direction;
-- live / compilation / collection characteristics;
-- creator continuity when it is actually visible;
-- other concrete semantic properties that can distinguish relevant future items
-  from clearly unrelated items.
-
-This view should be specific enough to help a downstream recommender rank candidate
-items, but it must remain grounded ONLY in the observed interactions.
-
-B) TRAJECTORY ABSTRACTION — domain-agnostic and collaborative
-Describe HOW the preference evolves within this observed window, independently of
-the concrete content. This view is used to cluster behaviors across users and learn
-behavior transitions.
-
-Allowed mechanism labels:
-[
-  "repetition",
-  "persistence",
-  "collection expansion",
-  "deepening",
-  "narrowing",
-  "broadening",
-  "shifting",
-  "returning",
-  "adjacent exploration",
-  "cross-category exploration",
-  "refinement",
-  "unknown"
-]
-
-Allowed scope labels:
-[
-  "same item",
-  "same creator",
-  "same collection/series",
-  "same subcategory",
-  "same broad category",
-  "related category",
-  "cross-category",
-  "mixed",
-  "unknown"
-]
-
-Allowed direction labels:
-[
-  "stable",
-  "repeat",
-  "deepen",
-  "narrow",
-  "broaden",
-  "shift",
-  "return",
-  "mixed",
-  "unknown"
-]
-
-
-TAXONOMY — USE THESE DEFINITIONS STRICTLY
-
-MECHANISM:
-- repetition:
-  Literal repetition of the EXACT SAME item_id inside the observed window.
-  NEVER use repetition merely because different items are similar.
-- persistence:
-  Different item_ids maintain the same broad preference without a clear move
-  toward a narrower/more specific preference.
-- collection expansion:
-  Different item_ids expand an identifiable creator/series/collection/family.
-- deepening:
-  Different item_ids move further into the same focused subcategory/style/theme.
-- narrowing:
-  Preference becomes more selective/specific than earlier interactions.
-- broadening:
-  Preference expands to a wider range while retaining a recognizable anchor.
-- shifting:
-  A clear move from one preference/category/style toward another.
-- returning:
-  The user comes back to an earlier preference after an intervening different one.
-- adjacent exploration:
-  Movement into a clearly related neighboring category/style.
-- cross-category exploration:
-  Movement across substantially different categories/styles.
-- refinement:
-  Different item_ids explore variants inside a very narrow preference.
-- unknown:
-  Only when the observed evidence is genuinely insufficient.
-
-SCOPE:
-- same item:
-  ONLY when the exact same item_id occurs more than once.
-- same creator:
-  Different item_ids but clear creator/artist continuity is visible.
-- same collection/series:
-  Different item_ids within an identifiable series/collection/family.
-- same subcategory:
-  Different item_ids sharing a focused genre/subgenre/product subtype.
-- same broad category:
-  Different item_ids sharing only a broad category.
-- related category:
-  Different but clearly neighboring categories.
-- cross-category:
-  Clearly different categories.
-- mixed:
-  No single relational scope dominates.
-- unknown:
-  Evidence is insufficient.
-
-DIRECTION:
-- repeat:
-  ONLY for literal repeat of an exact item_id.
-- stable:
-  Different item_ids maintain a broadly stable preference.
-- deepen:
-  Move further into a focused preference.
-- narrow:
-  Move toward a more specific subset.
-- broaden:
-  Expand the preference range.
-- shift:
-  Move toward a different preference.
-- return:
-  Revisit an earlier preference after leaving it.
-- mixed:
-  Multiple directions coexist.
-- unknown:
-  Evidence is insufficient.
-
-CRITICAL DISAMBIGUATION:
-- Different item_ids that are semantically similar are NOT "repetition".
-- Different albums/products from the same creator are NOT "same item".
-- Different items in the same focused style should usually be persistence,
-  deepening, refinement, or collection expansion depending on the evidence.
-- Use "repetition + same item + repeat" only when an exact item_id repeats.
-
-STRICT RULES:
-1. Use ONLY evidence present in the observed interactions.
-2. Do NOT predict or invent the user's future item.
-3. recommendation_behavior MUST preserve concrete semantic evidence when available.
-4. Avoid generic phrases such as "exploring related products", "expanding interests",
-   "showing varied preferences", or "continuing preferences" when a more specific
-   semantic description is supported.
-5. semantic_focus should contain short reusable semantic phrases, not full sentences.
-6. trajectory_signature MUST describe HOW behavior evolves, not WHAT content is preferred.
-7. Do NOT put artist/item/product titles into trajectory_signature.
-8. mechanism/scope/direction must be domain-agnostic.
-9. Prefer a specific supported label; use "unknown" only when evidence is genuinely weak.
-10. BEFORE choosing repetition/same item/repeat, explicitly check whether an exact
-    item_id occurs more than once. If all item_ids are distinct, those labels are forbidden.
-11. When item_ids are distinct, distinguish persistence vs collection expansion vs
-    deepening/refinement vs broadening/shifting from the semantic relations in the window.
-12. confidence reflects confidence in the trajectory abstraction, from 0.0 to 1.0.
-13. Return JSON only. No markdown.
-
-Return exactly:
-{{
-  "behavior_explanation": "1-2 concise sentences grounded in the observed interactions",
-  "recommendation_behavior": "one concise, concrete, semantically discriminative description of the observed preference",
-  "semantic_focus": ["3-8", "short", "semantic", "phrases"],
-  "trajectory_signature": "short domain-agnostic phrase describing HOW preference evolves",
-  "mechanism": "one allowed mechanism label",
-  "scope": "one allowed scope label",
-  "direction": "one allowed direction label",
-  "confidence": 0.0
-}}
-"""
+BASE_PROMPT_VERSION = "dual_view_discriminative_behavior_v2_taxonomy"
+PROMPT_VERSION = BASE_PROMPT_VERSION + "_how_v2"
+# The same prompt under the name it had while the experiments ran; such caches are read as HOW v2.
+ACCEPTED_VERSIONS = (PROMPT_VERSION, BASE_PROMPT_VERSION + "_threads_v1")
 
 
 class BatchedGemmaExtractor:
@@ -305,15 +101,14 @@ def read_cache(path: str | None, expected_config: dict | None = None,
             except json.JSONDecodeError:
                 counts["bad_json"] += 1
                 continue
-            accepted = {PROMPT_VERSION} | {BASE_PROMPT_VERSION + x for x in LEGACY_VERSIONS.get(DOMAIN, ())}
-            if rec.get("schema_version") != SCHEMA_TRAIN or rec.get("behavior_prompt_version") not in accepted:
+            if rec.get("schema_version") != SCHEMA_TRAIN or rec.get("behavior_prompt_version") not in ACCEPTED_VERSIONS:
                 counts["incompatible_schema_or_prompt"] += 1
                 continue
             if not rec.get("recommendation_behavior") or not rec.get("trajectory_signature"):
                 counts["missing_behavior"] += 1
                 continue
             config = rec.get("generation_config")
-            if config is not None and config.get("prompt_version") in accepted:
+            if config is not None and config.get("prompt_version") in ACCEPTED_VERSIONS:
                 config = {**config, "prompt_version": PROMPT_VERSION}
             if config is not None and expected_config is not None and config != expected_config:
                 counts["generation_config_mismatch"] += 1
@@ -342,15 +137,10 @@ def infer_missing(tasks: dict[str, Window], cache: dict[str, dict], args, cache_
               dynamic_ncols=True, mininterval=0.5, leave=True) as pbar:
         for offset in range(0, len(keys), args.llm_batch_size):
             batch_keys = keys[offset:offset + args.llm_batch_size]
-            if DOMAIN == "how_v2":
-                # window HOW v2, with the preceding train history as reference
-                hparts = {k: _how_v2.build_prompt(tasks[k]) for k in batch_keys}
-                prompts = [hparts[k][0] for k in batch_keys]
-            else:
-                prompts = [build_behavior_extraction_prompt(make_prompt_summary(tasks[k]))
-                           for k in batch_keys]
+            # window prompt with the preceding train history as reference
+            parts = {k: _how_v2.build_prompt(tasks[k]) for k in batch_keys}
             responses, _ = extractor.generate_batch(
-                prompts=prompts, max_new_tokens=args.max_new_tokens,
+                prompts=[parts[k][0] for k in batch_keys], max_new_tokens=args.max_new_tokens,
                 temperature=1.0, top_p=0.95, top_k=64, do_sample=False,
             )
             if len(responses) != len(batch_keys):
@@ -360,78 +150,25 @@ def infer_missing(tasks: dict[str, Window], cache: dict[str, dict], args, cache_
             calls += 1
             for key, response in zip(batch_keys, responses):
                 w = tasks[key]
-                if DOMAIN == "how_v2":
-                    f = _how_v2.record_fields(w, response, hparts[key][1], hparts[key][2])
-                    failures += not f["parse_ok"]
-                    _, _, _, adj, ev = enforce_structural_consistency(f["mechanism"], f["scope"], f["direction"], w.items)
-                    cache[key] = {"schema_version": SCHEMA_TRAIN, "behavior_prompt_version": PROMPT_VERSION,
-                                  "user_id": w.user_id, "interaction_sequence": w.items,
-                                  "generation_config": generation_config(args), **f,
-                                  "consistency_adjustments": adj, "structural_evidence": ev,
-                                  "pattern_description": f["recommendation_behavior"],
-                                  "keywords": f["semantic_focus"], "raw_response": response}
-                    continue
-                try:
-                    p = parse_json_response(response)
-                    rb = str(p.get("recommendation_behavior") or "").strip()
-                    ts = str(p.get("trajectory_signature") or "").strip()
-                    if not rb or not ts:
-                        raise ValueError("Missing recommendation_behavior / trajectory_signature")
-                    sf = p.get("semantic_focus") or []
-                    if not isinstance(sf, list):
-                        sf = [sf]
-                    sf = [str(x).strip() for x in sf if str(x).strip()][:8]
-                    m, s, d, adj, ev = enforce_structural_consistency(
-                        str(p.get("mechanism") or "unknown").replace("_", " "),
-                        str(p.get("scope") or "unknown").replace("_", " "),
-                        str(p.get("direction") or "unknown").replace("_", " "),
-                        w.items,
-                    )
-                    confidence = max(0., min(1., float(p.get("confidence") or 0.)))
-                    explanation = str(p.get("behavior_explanation") or "").strip()
-                    ok, error = True, None
-                except Exception as ex:
-                    failures += 1
-                    cat = list(dict.fromkeys(x.get("item_category", "Unknown") for x in w.items))
-                    rb = "Observed preference is concentrated around: " + ", ".join(cat[:4]) + "."
-                    ts = "uncertain observed behavior"
-                    explanation = f"User purchased {len(w.items)} observed items."
-                    sf, m, s, d, adj = cat[:8], "unknown", "unknown", "unknown", []
-                    _, _, _, _, ev = enforce_structural_consistency(m, s, d, w.items)
-                    confidence = 0.0
-                    ok, error = False, repr(ex)
-                cache[key] = {
-                    "schema_version": SCHEMA_TRAIN,
-                    "behavior_prompt_version": PROMPT_VERSION,
-                    "user_id": w.user_id, "interaction_sequence": w.items,
-                    "generation_config": generation_config(args),
-                    "behavior_explanation": explanation,
-                    "recommendation_behavior": rb,
-                    "semantic_focus": sf, "trajectory_signature": ts,
-                    "behavior_signature": ts,
-                    "mechanism": m, "scope": s, "direction": d,
-                    "confidence": confidence,
-                    "consistency_adjustments": adj, "structural_evidence": ev,
-                    "pattern_description": rb, "keywords": sf,
-                    "parse_ok": ok, "parse_error": error, "raw_response": response,
-                }
+                f = _how_v2.record_fields(w, response, parts[key][1], parts[key][2])
+                failures += not f["parse_ok"]
+                _, _, _, adj, ev = enforce_structural_consistency(f["mechanism"], f["scope"], f["direction"], w.items)
+                cache[key] = {"schema_version": SCHEMA_TRAIN, "behavior_prompt_version": PROMPT_VERSION,
+                              "user_id": w.user_id, "interaction_sequence": w.items,
+                              "generation_config": generation_config(args), **f,
+                              "consistency_adjustments": adj, "structural_evidence": ev,
+                              "pattern_description": f["recommendation_behavior"],
+                              "keywords": f["semantic_focus"], "raw_response": response}
             # Durable per-batch cache: interruption does not repeat completed batches.
-            with cache_output.open("a", encoding="utf-8") as f:
+            with cache_output.open("a", encoding="utf-8") as fo:
                 for key in batch_keys:
-                    f.write(json.dumps(cache[key], ensure_ascii=False) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-            # Progress advances only AFTER checkpoint has been safely written.
+                    fo.write(json.dumps(cache[key], ensure_ascii=False) + "\n")
+                fo.flush()
+                os.fsync(fo.fileno())
             pbar.update(len(batch_keys))
             pbar.set_postfix(batch=f"{calls}/{(len(keys) + args.llm_batch_size - 1) // args.llm_batch_size}",
                              parse_fail=failures, refresh=False)
     return {"new_windows": len(keys), "calls": calls, "parse_failures": failures}
-
-
-# -----------------------------------------------------------------------------
-# Backend interface consumed by bt4rec.cli.precompute
-# -----------------------------------------------------------------------------
-from bt4rec.behavior import records as _records  # noqa: E402
 
 
 def generation_config(args) -> dict:
@@ -439,7 +176,5 @@ def generation_config(args) -> dict:
 
 
 NAME = "gemma"
-OUTPUT_SUBDIR = ""  # precomputed/<dataset>/
-LEGACY_TRAIN_NAMES = ("local_memories_gemma_text.jsonl", "local_memories_gemma.jsonl")
-DEFAULTS = {"model_name": "unsloth/gemma-3-4b-it-unsloth-bnb-4bit", "max_seq_length": 2048,
-            "max_new_tokens": 256, "llm_batch_size": 8, "max_attempts": 1}
+DEFAULTS = {"model_name": "unsloth/gemma-3-4b-it-unsloth-bnb-4bit", "max_seq_length": 3072,
+            "max_new_tokens": 1024, "llm_batch_size": 8, "max_attempts": 1}

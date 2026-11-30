@@ -159,74 +159,10 @@ Return ALL labels; do not stop after the top few candidates.
 """
 
 
-def build_recent3_rank_prompt(
-    *,
-    history_items: List[Dict[str, str]],
-    candidate_items: List[Dict[str, str]],
-    recent3_behaviors: List[Dict[str, Any]],
-) -> str:
-    """Recent-3 baseline: three observed semantic behaviors, NO Tree transition.
-
-    Build from the *unchanged* List ranking prompt, then replace only the
-    observed-behavior section and its interpretation. The existing Native,
-    Latest-only, and Tree prompts are never modified.
-    """
-    if not recent3_behaviors or len(recent3_behaviors) > 3:
-        raise ValueError("Recent-3 requires between 1 and 3 observed behaviors")
-    prompt = build_rank_prompt(
-        history_items=history_items,
-        candidate_items=candidate_items,
-        latest_behavior=None,
-        predicted_transition=None,
-    )
-    semantic_evidence = [
-        {
-            "recommendation_behavior": b.get("recommendation_behavior", ""),
-            "semantic_focus": b.get("semantic_focus", []),
-        }
-        for b in recent3_behaviors
-    ]
-    recent_block = json.dumps(semantic_evidence, ensure_ascii=False, indent=2)
-    old_section = "2) LATEST OBSERVED BEHAVIOR — WHAT the user currently prefers\nNot provided."
-    new_section = (
-        "2) RECENT OBSERVED BEHAVIORS — WHAT the user has preferred "
-        "across recent local windows (oldest to newest)\n"
-        + recent_block
-    )
-    if prompt.count(old_section) != 1:
-        raise AssertionError("Recent-3 prompt failed to locate the observed-behavior section")
-    prompt = prompt.replace(old_section, new_section, 1)
-    old_rule = (
-        "- The LATEST OBSERVED BEHAVIOR is the semantic anchor: it describes WHAT content\n"
-        "  the target user currently prefers."
-    )
-    new_rule = (
-        "- The RECENT OBSERVED BEHAVIORS are chronological personal semantic evidence.\n"
-        "  Consider all available windows; emphasize newer evidence without ignoring\n"
-        "  recurring patterns. These are observations, NOT predicted transitions."
-    )
-    if prompt.count(old_rule) != 1:
-        raise AssertionError("Recent-3 prompt failed to locate the interpretation rule")
-    prompt = prompt.replace(old_rule, new_rule, 1)
-    # The transition section remains 'Not provided.' and no Tree-derived state
-    # evidence is included. All ranking and output-format instructions stay intact.
-    return prompt
-
-
-def controlled_prompt(history_items, candidate_items, latest, how, recent3=None):
-    """ALL controlled conditions use identical guidance framing and output rules.
-
-    The original bt4rec prompt is reused verbatim, apart from the minimal,
-    mode-independent changes that remove the claim that even random/observed HOW
-    is a genuinely PREDICTED transition. Only the HOW block varies by condition.
-    """
-    if recent3 is None:
-        prompt = build_rank_prompt(history_items=history_items, candidate_items=candidate_items,
-                                   latest_behavior=latest, predicted_transition=None)
-    else:
-        prompt = build_recent3_rank_prompt(history_items=history_items,
-                                           candidate_items=candidate_items,
-                                           recent3_behaviors=recent3)
+def controlled_prompt(history_items, candidate_items, latest, how):
+    """The ranking template with section 3 holding the HOW guidance (the template of the original paper)."""
+    prompt = build_rank_prompt(history_items=history_items, candidate_items=candidate_items,
+                               latest_behavior=latest, predicted_transition=None)
     old = '3) PREDICTED NEXT TRANSITION — HOW the current preference is expected to evolve\nNot provided.'
     val = (json.dumps(how, ensure_ascii=False, indent=2) if how is not None else 'Not provided.')
     new = '3) ADDITIONAL BEHAVIOR GUIDANCE — possible HOW evolution of the current preference\n' + val
@@ -245,7 +181,7 @@ def controlled_prompt(history_items, candidate_items, latest, how, recent3=None)
     return prompt
 
 
-# ---- History-anchored controlled template (HOW v2 modes, bt4rec.cli.run_v2) ----
+# ---- History-anchored template (default of bt4rec.cli.run) ----
 # Same sections as controlled_prompt; only the evidence priority changes: the item history is
 # the primary evidence (matched directly at title level), the WHAT summary is a possibly lossy
 # aid, and HOW guidance is unchanged. Motivation: on Video_Games the WHAT summary drops
@@ -282,7 +218,7 @@ def controlled_hist_prompt(history_items, candidate_items, latest, how):
     return prompt
 
 
-# ---- Collaborative shortlist (CoMemTree with HOW v2) ----
+# ---- Collaborative shortlist (CoMemTree) ----
 SHORTLIST_NOTE = ('The candidates below are a shortlist chosen by collaborative memory and are LISTED BEST FIRST: C01 '
                   'is the candidate whose relation to the history best matches what users in the same situation chose '
                   'next, then C02, and so on. This order is a strong prior that is usually right: keep it unless your '

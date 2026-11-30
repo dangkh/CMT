@@ -1,422 +1,231 @@
 """
-CoMemTree inference: rank the frozen candidates of every evaluation user under the
-requested conditions (``--modes``) with one Qwen2.5 list-ranking call per user and mode.
+CoMemTree ranking: rank the 20 frozen candidates of every evaluation user, one Qwen2.5 list-ranking call per
+user and mode.
 
-WHAT = the user's own latest observed semantic behavior (recommendation_behavior +
-       semantic_focus of the latest window; tree_v2: the latest 3 windows).
-HOW  = how that preference is expected to evolve: mechanism + scope +
-       trajectory_signature of the next behavior state predicted by the collaborative
-       Tree (CoMemTree).
+Modes (--modes)
+---------------
+  native  history and candidates only (LLMRank); needs neither behaviour memories nor scores
+  tree    CoMemTree: the prompt shows the user's latest window (WHAT and HOW v2); the top --shortlist
+          candidates by the collaborative tree score are LISTED BEST FIRST, the LLM ranks them, and the other
+          candidates follow in score order
 
-Conditions (bt4rec.inference.constants)
----------------------------------------
-native, latest_what_only, latest_how_only, tree, tree_v2
+Inputs
+------
+--precomputed-behaviors  HOW v2 memories, <how_v2_dir>/test_shared.jsonl (bt4rec.cli.precompute)
+--cand-scores            candidate scores, results/tree_scores_<dataset>.json (bt4rec.cli.score_tree)
 
-Pipeline
---------
-precomputed test behaviors
-    -> trajectory-only mapping to the frozen Tree states
-    -> query the reverse suffix Tree (--tree-max-query-order)
-    -> prompt = history + WHAT + HOW + candidates
-    -> list ranking (C01..Cn labels), no retry, missing labels appended in frozen order
-
-Guarantees
-----------
-- No behavior generation at inference time; no test item enters a prompt.
-- Candidate order is loaded exactly from --candidate-file and never reshuffled.
-- Test behaviors are mapped with the SAME text/compatibility rule used to build the Tree;
-  the mapping confidence filter follows the Tree metadata unless overridden.
-- Semantic fields of other users / cluster members never enter the prompt: a predicted
-  state contributes only its abstract HOW.
-
-Example
--------
-python -m bt4rec.cli.run --dataset CDs --modes native,latest_what_only,latest_how_only,tree,tree_v2
+    python -m bt4rec.cli.run --dataset Video_Games --modes native,tree
 """
 from __future__ import annotations
 
 import argparse
 import gc
 import json
-import re
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import torch
 from tqdm.auto import tqdm
 
-from bt4rec.common.io import (
-    append_jsonl,
-    dump_json,
-    load_json,
-    load_user_ids_file,
-    processed_users_from_jsonl,
-    read_jsonl,
-)
+from bt4rec.behavior import how_v2 as H
+from bt4rec.common.io import append_jsonl, dump_json, load_json, load_user_ids_file, processed_users_from_jsonl, read_jsonl
 from bt4rec.common.seeding import set_seed
-from bt4rec.data.behavior_cache import (
-    latest_behavior_view,
-    load_precomputed_behaviors,
-    recent3_behavior_views,
-)
-from bt4rec.data.candidates import get_candidates_for_user, load_candidate_file, validate_frozen_users
+from bt4rec.config import load_dataset_config
+from bt4rec.data.behavior_cache import latest_behavior_view, load_precomputed_behaviors
+from bt4rec.data.candidates import get_candidates_for_user, load_candidate_file
 from bt4rec.data.items import as_str_list, get_item_info, normalize_items
-from bt4rec.eval.metrics import (
-    aggregate_complete_intersection,
-    aggregate_mode,
-    metric_gain,
-    paired_bootstrap,
-    target_rank,
-)
-from bt4rec.guidance.sources import how_only
-from bt4rec.inference.audit import manifest_checkpoint, validate_tree_provenance
-from bt4rec.inference.constants import RANK_PROMPT_VERSION, REFERENCE_MODE, SCHEMA_VERSION, TREE_MODES
-from bt4rec.inference.inputs import resolve_inputs
-from bt4rec.llm.ranker import RANK_SYSTEM_PROMPT, LocalQwenRanker
-from bt4rec.ranking.modes import mode_prompt, requested_modes
-from bt4rec.tree.query import ReverseBehaviorTree, latest_accepted_state_suffix
-from bt4rec.tree.vocab import ClusterStateVocabulary
+from bt4rec.eval.metrics import aggregate_mode, metric_gain, paired_bootstrap, target_rank
+from bt4rec.ranking.prompts import build_rank_prompt, ordered_shortlist_prompt
+
+SCHEMA_VERSION = 'bt4rec_comemtree_v1'
+RANK_PROMPT_VERSION = 'comemtree_list_v1'
+MODES = ('native', 'tree')
+RANKER_FACTORY = None  # tests: callable(args) -> object with rank_jobs() / stats()
 
 
-def comemtree_cost(a, rows, modes, users, test_cache):
-    """Per-mode cost in the shared bt4rec_cost_v1 layout (see bt4rec.eval.cost).
-
-    Online = 1 ranking call per user per mode. Behaviour extraction (one LLM call
-    per 3-item window) and Tree construction are precomputed once and reported as
-    upstream / memory so they can be compared with the baselines' build cost.
-    """
-    from bt4rec.eval.cost import CostTracker, memory_block
-    by_mode = {}
-    for mode in modes:
-        t = CostTracker(f'comemtree:{mode}')
-        for r in rows:
-            m = r.get('rankings', {}).get(mode, {})
-            t.llm('ranking', r['user_id'], int(m.get('input_tokens', 0) or 0),
-                  int(m.get('output_tokens', 0) or 0))
-        by_mode[mode] = t.summary(users)['online']
-        by_mode[mode]['token_counts_available'] = all('input_tokens' in r.get('rankings', {}).get(mode, {})
-                                                      for r in rows)
-    windows = {u: len(test_cache[u].get('generated_behaviors') or []) for u in users}
-    states = nodes = None
-    try:
-        states = len(load_json(a.states_json).get('states', []))
-        tj = load_json(a.tree_json)
-        nodes = len(tj.get('nodes', {})) if isinstance(tj, dict) else None
-    except Exception:
-        pass
-    train_windows = None
-    try:
-        tb = str(Path(a.precomputed_behaviors).parent / 'train_shared.jsonl')
-        with open(tb, encoding='utf8') as f:
-            train_windows = sum(1 for line in f if line.strip())
-    except Exception:
-        pass
-    memory = memory_block(
-        total=sum(windows.values()), per_user=windows,
-        kinds={'behavior_memories_eval_users': sum(windows.values()),
-               'train_behavior_memories': train_windows,
-               'tree_behavior_states': states, 'tree_nodes': nodes},
-        scope='per_user behaviour memories + one global Tree',
-        note='Each 3-item TRAIN window yields one behaviour memory (1 extraction LLM call). '
-             'The Tree is built from train-user memories without extra LLM calls.')
-    return {'schema_version': 'bt4rec_cost_v1', 'method': 'comemtree', 'num_eval_users': len(users),
-            'by_mode': by_mode,
-            'upstream_reused': {'behavior_extraction_llm_calls_eval_users': sum(windows.values()),
-                                'behavior_extraction_calls_per_user': (sum(windows.values()) / max(1, len(users))),
-                                'train_behavior_extraction_llm_calls': train_windows,
-                                'note': 'precomputed once (bt4rec.cli.precompute); shared by CoMemTree '
-                                        'modes and aMem4Rec. Tokens are printed by precompute.'},
-            'online_embedding': {'texts_per_user': (sum(windows.values()) / max(1, len(users))),
-                                 'note': 'each behaviour is embedded once to map it to a Tree state'},
-            'memory': memory}
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--dataset', required=True, help='CDs | Video_Games | Books | ML (configs/datasets/*.yaml)')
+    p.add_argument('--modes', default='native,tree', help='comma list of: native, tree')
+    p.add_argument('--data-root', default='data')
+    p.add_argument('--precomputed-behaviors', default=None,
+                   help='default: <how_v2_dir of the dataset config>/test_shared.jsonl')
+    p.add_argument('--cand-scores', default=None, help='default: results/tree_scores_<dataset>.json')
+    p.add_argument('--shortlist', type=int, default=10, help='candidates listed best first in the tree mode')
+    p.add_argument('--template', choices=['hist', 'paper'], default='hist',
+                   help='hist: the item history is the primary evidence; paper: the latest WHAT is the anchor')
+    p.add_argument('--user-ids-file', default=None)
+    p.add_argument('--candidate-file', default=None)
+    p.add_argument('--history-size', type=int, default=None)
+    p.add_argument('--start-user', type=int, default=0)
+    p.add_argument('--max-users', type=int, default=1000)
+    p.add_argument('--model', default='Qwen/Qwen2.5-7B-Instruct')
+    p.add_argument('--max-seq-length', type=int, default=8192)
+    p.add_argument('--load-in-4bit', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--rank-max-new-tokens', type=int, default=1024)
+    p.add_argument('--temperature', type=float, default=0.0)
+    p.add_argument('--llm-batch-size', type=int, default=8)
+    p.add_argument('--output-root', default='results/comemtree')
+    p.add_argument('--run-dir', default=None)
+    p.add_argument('--resume', action='store_true', help='continue an interrupted run in --run-dir')
+    p.add_argument('--prompts-only', action='store_true', help='write the prompts, skip the LLM')
+    p.add_argument('--seed', type=int, default=42)
+    return p.parse_args(argv)
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        description="CoMemTree inference (Qwen list ranking, frozen protocol). "
-                    "Minimal: --dataset CDs (presets: configs/datasets/*.yaml)."
-    )
-    p.add_argument("--dataset", required=True,
-                   help="CDs | Video_Games | ML | Books")
-    p.add_argument("--tree", "--tree-dir", dest="tree_dir", default=None,
-                   help="Optional Tree directory override. Default auto-resolved from --dataset, "
-                        "e.g. trees/ML_1000_20, trees/CDs_1000_20, trees/VGs_1000_20.")
-    p.add_argument("--tree-root", default="trees",
-                   help="Folder holding the standardized dataset Trees (default: trees)")
-    p.add_argument("--data-root", default="data")
-    p.add_argument("--precompute-root", default="precomputed")
-    p.add_argument("--output-root", default="results/comemtree")
-    p.add_argument("--run-dir", default=None,
-                   help="Explicit run folder, chiefly for --resume; otherwise named automatically")
-    p.add_argument("--behavior-model", choices=["qwen", "gemma"], default="qwen",
-                   help="Only sets default cache path and expected Tree provenance; never converts caches")
-    p.add_argument("--items", default=None)
-    p.add_argument("--sequences", default=None)
-    p.add_argument("--negatives", default=None)
-    p.add_argument("--candidate-file", default=None)
-    p.add_argument("--user-ids-file", default=None,
-                   help="Optional frozen cohort override; by default data/<dataset>/protocol/eval_users_1000.json")
-    p.add_argument("--precomputed-behaviors", default=None,
-                   help="Default: precomputed/<dataset>/test_shared.jsonl; optional model subfolder fallback")
-    p.add_argument("--states-json", default=None)
-    p.add_argument("--state-embeddings", default=None)
-    p.add_argument("--tree-json", default=None)
-    p.add_argument("--allow-tree-source-mismatch", action="store_true",
-                   help="Override strict source-path provenance check (not recommended)")
-    p.add_argument("--require-eval-users-in-tree", action="store_true",
-                   help="Optional restrictive audit: reject eval users absent from Tree training-user metadata. "
-                        "Default OFF: an unseen user can query a collaborative Tree by mapping behavior states.")
-    p.add_argument("--embedding-model", default=None)
-    p.add_argument("--embedding-device", choices=["auto", "cpu", "cuda"], default="auto")
-    p.add_argument("--embedding-batch-size", type=int, default=128)
-    p.add_argument("--cluster-text-field", choices=["structured_combined", "how3", "trajectory_signature", "behavior_signature"], default=None)
-    p.add_argument("--mapping-min-similarity", type=float, default=None)
-    p.add_argument("--mapping-min-margin", type=float, default=None)
-    p.add_argument("--respect-mapping-filter", action=argparse.BooleanOptionalAction, default=None,
-                   help="Apply the similarity/margin confidence filter when mapping test behaviors to "
-                        "states. Default: follow the Tree (OFF unless it was built with --confidence-filter).")
-    p.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct", help="ranking LLM (Unsloth, Qwen chat template)")
-    p.add_argument("--max-seq-length", type=int, default=8192)
-    p.add_argument("--load-in-4bit", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--rank-max-new-tokens", type=int, default=1024)
-    p.add_argument("--temperature", type=float, default=0.0)
-    p.add_argument("--llm-batch-size", type=int, default=8)
-    p.add_argument("--history-size", type=int, default=None,
-                   help="Default: 30 for ML, 20 for other datasets")
-    p.add_argument("--max-train-interactions", type=int, default=None,
-                   help="Diagnostic only: cache's own precompute history takes precedence")
-    p.add_argument("--max-behaviors", type=int, default=0,
-                   help="Recent HOW windows to map into Tree; 0=all. Latest WHAT always latest overall.")
-    p.add_argument("--top-next", type=int, default=1)
-    p.add_argument("--tree-max-query-order", type=int, default=0,
-                   help="0=full Tree configured max_order, 1/2/...=order cap")
-    p.add_argument("--strict-cache-history", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--start-user", type=int, default=0)
-    p.add_argument("--max-users", type=int, default=1000,
-                   help="Select up to N users in frozen eval_users_1000.json order; 0=all. "
-                        "Use --user-ids-file to choose a different frozen cohort.")
-    p.add_argument("--candidate-size", type=int, default=20)
-    p.add_argument("--prompt-example-user", default=None,
-                   help="User ID for the saved filled-in example; defaults to first selected user")
-    p.add_argument("--save-all-prompts", action="store_true",
-                   help="Optionally save filled-in prompts for every evaluated user and mode")
-    p.add_argument("--prompts-only", action="store_true",
-                   help="Map behaviors and save filled-in prompts, but skip Qwen ranking")
-    p.add_argument("--validate-only", action="store_true",
-                   help="Validate all frozen inputs/cache without loading encoder or ranking LLM")
-    p.add_argument("--resume", action="store_true",
-                   help="Continue results in explicit --run-dir (requires same frozen run configuration)")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--modes", default="native,latest_what_only,latest_how_only,tree,tree_v2",
-                   help="Comma-separated conditions: native, latest_what_only, latest_how_only, tree, tree_v2. "
-                        "All share history/candidates/parser.")
-    p.add_argument("--require-user-disjoint-tree", action="store_true",
-                   help="Fail if Tree metadata indicates any training/eval user overlap or lacks coverage metadata")
-    return p.parse_args()
+def mode_prompt(mode: str, rec: dict, template: str) -> str:
+    h, c = rec['history_items'], rec['candidate_items']
+    if mode == 'native':
+        return build_rank_prompt(history_items=h, candidate_items=c, latest_behavior=None, predicted_transition=None)
+    if mode == 'tree':
+        return ordered_shortlist_prompt(h, [c[i] for i in rec['shown']], rec['latest_behavior'], rec['how'], template)
+    raise ValueError(f'Unknown mode {mode!r}')
 
 
-def main():
-    a = resolve_inputs(parse_args())
-    if a.respect_mapping_filter is None:
-        # Follow the Tree: test behaviors are mapped with the same confidence filter
-        # setting that was used for the training assignments.
-        aq = (load_json(a.states_json).get('metadata', {}).get('cluster_quality', {})
-              .get('assignment_quality', {}))
-        a.respect_mapping_filter = not bool(aq.get('keep_ambiguous_assignments', False))
-        print(f'[INFO] respect_mapping_filter={a.respect_mapping_filter} (from Tree metadata)', flush=True)
-    modes = requested_modes(a.modes)
+def main(argv=None) -> None:
+    a = parse_args(argv)
+    cfg = load_dataset_config(a.dataset)
+    ds = cfg['dataset']
+    modes = [m.strip() for m in a.modes.split(',') if m.strip()]
+    if not modes or set(modes) - set(MODES) or len(set(modes)) != len(modes):
+        raise ValueError(f'--modes must be distinct values of {MODES}; got {modes}')
     set_seed(a.seed)
-    items = normalize_items(load_json(a.items))
-    sequences = {str(k):v for k,v in load_json(a.sequences).items()}
-    test_cache = load_precomputed_behaviors(a.precomputed_behaviors)
-    frozen = load_candidate_file(a.candidate_file)
-    requested = load_user_ids_file(a.user_ids_file)
-    if not requested or len(requested)!=len(set(requested)):
-        raise ValueError('Frozen eval users list missing or duplicated')
-    users = requested[a.start_user:]
-    if a.max_users>0:
-        users=users[:a.max_users]
-    if not users:
-        raise ValueError('No selected users')
-    for uid in users:
-        if uid not in sequences or uid not in frozen or uid not in test_cache:
-            raise ValueError(f'{uid} missing sequences/candidates/test behaviors')
-    prov = validate_tree_provenance(a,users)
-    if a.require_user_disjoint_tree and prov.get('user_disjoint_tree_cohort') is not True:
-        raise ValueError(f'--require-user-disjoint-tree failed: {prov}')
-    audit = validate_frozen_users(users,sequences,frozen,test_cache,items,
-                                  a.candidate_size,a.strict_cache_history)
-    info = {'dataset':a.dataset,'num_users':len(users),'candidate_size':a.candidate_size,
-            'history_size':a.history_size,'modes':modes,'tree_provenance':prov,'frozen':audit}
-    print('[VALIDATION]',json.dumps(info,ensure_ascii=False,indent=2),flush=True)
-    if a.validate_only:
-        return
+    hs = a.history_size or int(cfg.get('history_size', 20))
+    pre = cfg.get('how_v2_dir') or f'precomputed/{ds}_how_v2'
+    behaviors_path = a.precomputed_behaviors or f'{pre}/test_shared.jsonl'
+    items = normalize_items(load_json(f'{a.data_root}/{ds}/items.json'))
+    sequences = {str(k): v for k, v in load_json(f'{a.data_root}/{ds}/user_sequences.json').items()}
+    frozen = load_candidate_file(a.candidate_file or cfg['candidate_file'])
+    users = load_user_ids_file(a.user_ids_file or cfg['eval_users'])[a.start_user:]
+    if a.max_users > 0:
+        users = users[:a.max_users]
+    use_tree = 'tree' in modes
+    test_cache, scores = {}, {}
+    if use_tree:
+        test_cache = load_precomputed_behaviors(behaviors_path)
+        lacking = [u for u in users if u not in test_cache or not H.steps_of(test_cache[u]['generated_behaviors'][-1])]
+        if lacking:
+            raise ValueError(f'{len(lacking)} users have no HOW v2 memory in {behaviors_path} (first={lacking[:3]}): '
+                             'run python -m bt4rec.cli.precompute')
+        path = a.cand_scores or f'results/tree_scores_{ds}.json'
+        scores = load_json(path)['users']
+        missing = [u for u in users if u not in scores]
+        if missing:
+            raise ValueError(f'{len(missing)} users have no candidate scores in {path} (first={missing[:3]}): '
+                             'run python -m bt4rec.cli.score_tree')
 
-    stamp=datetime.now(ZoneInfo('Australia/Sydney')).strftime('%Y%m%d_%H%M%S')
-    order_tag = 'fulltree' if a.tree_max_query_order==0 else f'order{a.tree_max_query_order}'
-    model_tag = '' if a.model=='Qwen/Qwen2.5-7B-Instruct' else \
-        '_' + re.sub(r'[^A-Za-z0-9.]+','-',a.model.split('/')[-1]).strip('-')
-    run_dir=Path(a.run_dir) if a.run_dir else Path(a.output_root)/(f'{a.dataset}_{len(users)}_{a.history_size}_{order_tag}{model_tag}_{stamp}')
-    if a.resume and not a.run_dir:
-        raise ValueError('--resume requires --run-dir')
+    stamp = datetime.now(ZoneInfo('Australia/Sydney')).strftime('%Y%m%d_%H%M%S')
+    run_dir = Path(a.run_dir) if a.run_dir else Path(a.output_root) / f'{ds}_{len(users)}_{stamp}'
     if run_dir.exists() and not a.resume:
-        raise FileExistsError(f'Output run dir exists: {run_dir}')
-    run_dir.mkdir(parents=True,exist_ok=True)
-    manifest=run_dir/'run_manifest.json'
-    checkpoints=manifest_checkpoint(a,modes,users)
-    if a.resume:
-        if not manifest.is_file() or load_json(manifest).get('checkpoints')!=checkpoints:
-            raise ValueError('Cannot resume: configuration/file hashes changed')
+        raise FileExistsError(f'Output run dir exists: {run_dir} (use --resume)')
+    run_dir.mkdir(parents=True, exist_ok=True)
+    config = dict(vars(a))
+    manifest = run_dir / 'run_manifest.json'
+    if a.resume and manifest.is_file():
+        old = load_json(manifest)['config']
+        keep = ('modes', 'shortlist', 'template', 'cand_scores', 'precomputed_behaviors', 'history_size', 'model')
+        if any(old.get(k) != config.get(k) for k in keep):
+            raise ValueError('Cannot resume: the configuration changed')
     else:
-        dump_json(manifest,{'checkpoints':checkpoints,'config':vars(a),'validation':info,
-                            'created_at_sydney':stamp,'description':'CoMemTree controlled ranking conditions'})
-    path=run_dir/'rankings.jsonl'
-    done = processed_users_from_jsonl(path) if a.resume else set()
-    pending=[uid for uid in users if uid not in done]
-    if not pending:
-        # The previous summary is left in place instead of overwritten.
-        print('[RESUME] No new users; existing outputs preserved',flush=True)
-        return
-    print(f'[RUN] {run_dir} | users={len(users)} pending={len(pending)} modes={modes}',flush=True)
+        dump_json(manifest, {'config': config, 'created_at_sydney': stamp, 'users': len(users),
+                             'precomputed_behaviors': behaviors_path if use_tree else None})
+    path = run_dir / 'rankings.jsonl'
+    done = processed_users_from_jsonl(path, SCHEMA_VERSION, RANK_PROMPT_VERSION) if a.resume else set()
+    pending = [u for u in users if u not in done]
+    print(f'[RUN] {run_dir} | users={len(users)} pending={len(pending)} modes={modes}', flush=True)
 
-    behaviors_by_user = {}
-    for uid in pending:
-        all_b=test_cache[uid]['generated_behaviors']
-        behaviors_by_user[uid]=(all_b[-a.max_behaviors:] if a.max_behaviors>0 else all_b)
-    vocab=ClusterStateVocabulary(states_json=a.states_json,state_embeddings_npy=a.state_embeddings,
-            embedding_model=a.embedding_model,embedding_device=a.embedding_device,
-            embedding_batch_size=a.embedding_batch_size,cluster_text_field=a.cluster_text_field,
-            min_similarity=a.mapping_min_similarity,min_margin=a.mapping_min_margin,
-            respect_mapping_filter=a.respect_mapping_filter)
-    try:
-        mapped=vocab.map_users(behaviors_by_user)
-        tree=ReverseBehaviorTree(a.tree_json,vocab)
-        prepared=[]
-        for uid in tqdm(pending,desc='Prepare controlled guidance',unit='user'):
-            seq=sequences[uid]
-            latest=latest_behavior_view(test_cache[uid]['generated_behaviors'])
-            recent3=recent3_behavior_views(test_cache[uid]['generated_behaviors'])
-            suffix=latest_accepted_state_suffix(mapped.get(uid,[]),
-                                                collapse_consecutive=tree.collapse_consecutive_states)
-            tr=tree.query(suffix,top_next=a.top_next,max_query_order=a.tree_max_query_order)
-            predicted=tr.get('predicted_next_states',[])
-            if not predicted and TREE_MODES & set(modes):
-                raise ValueError(f'{uid}: Tree query yielded no continuation')
-            cand_ids,targets=get_candidates_for_user(uid,seq,{},frozen,a.seed)
-            if len(targets)!=1:
-                raise ValueError(f'{uid}: frozen protocol expects one held-out test target')
-            hist=[get_item_info(x,items) for x in as_str_list(seq.get('train'))[-a.history_size:]]
-            cmeta=[get_item_info(x,items) for x in cand_ids]
-            hows={}
-            metadata={}
-            if 'latest_how_only' in modes:
-                hows['latest_how']=how_only(test_cache[uid]['generated_behaviors'][-1])
-            if TREE_MODES & set(modes):
-                hows['tree']=how_only(predicted[0])
-                metadata['tree']={'state_id':predicted[0]['state_id'],
-                                  'probability':predicted[0].get('probability'),
-                                  'support_user_count':predicted[0].get('support_user_count')}
-            rec={'user_id':uid,'history_items':hist,'candidate_items':cmeta,
-                 'candidate_ids':cand_ids,'targets':targets,
-                 'latest_behavior':latest,'recent3_behaviors':recent3,'hows':hows,
-                 'guidance_metadata':metadata,'tree_result':tr,
-                 'state_mappings':mapped.get(uid,[]),'tree_query_state_suffix':suffix,
-                 'predicted_transition':predicted}
-            rec['prompts']={m:mode_prompt(m,rec) for m in modes}
-            prepared.append(rec)
-        # All prompts generated BEFORE any ranker inference. Their modalities are inspectable.
-        selected=next((x for x in prepared if x['user_id']==a.prompt_example_user),prepared[0])
-        text=['Dataset: '+a.dataset,'User: '+selected['user_id'],
-              'System prompt: '+RANK_SYSTEM_PROMPT]
-        for mode,p in selected['prompts'].items():
-            text.extend(['','='*18+f' {mode} '+'='*18,p])
-        (run_dir/'prompt_example.txt').write_text('\n'.join(text)+'\n',encoding='utf8')
-        dump_json(run_dir/'prompt_example.json',{'dataset':a.dataset,'user_id':selected['user_id'],
-               'candidate_label_map':{f'C{i:02d}':x for i,x in enumerate(selected['candidate_ids'],1)},
-               'latest_behavior':selected['latest_behavior'],
-               'guidance':selected['hows'],
-               'prompts':selected['prompts']})
-        if a.save_all_prompts:
-            with (run_dir/'prompts_all.jsonl').open('w',encoding='utf8') as fo:
-                for rec in prepared:
-                    fo.write(json.dumps({'user_id':rec['user_id'],'prompts':rec['prompts']},ensure_ascii=False)+'\n')
-    finally:
-        vocab.release_encoder()
+    prepared = []
+    for uid in tqdm(pending, desc='Prepare prompts', unit='user'):
+        seq = sequences[uid]
+        cand_ids, targets = get_candidates_for_user(uid, seq, {}, frozen, a.seed)
+        if len(targets) != 1:
+            raise ValueError(f'{uid}: the frozen protocol expects one held-out test target')
+        hids = as_str_list(seq.get('train'))[-hs:]
+        hist = [get_item_info(x, items) for x in hids]
+        rec = {'user_id': uid, 'candidate_ids': cand_ids, 'targets': targets, 'history_items': hist,
+               'candidate_items': [get_item_info(x, items) for x in cand_ids]}
+        if use_tree:
+            behaviors = test_cache[uid]['generated_behaviors']
+            cs = scores[uid]
+            if [str(x) for x in cs['cands']] != [str(x) for x in cand_ids]:
+                raise ValueError(f'{uid}: --cand-scores candidates differ from the frozen candidates')
+            rec['latest_behavior'] = latest_behavior_view(behaviors)
+            rec['how'] = H.render_personal(H.steps_of(behaviors[-1]), hids, [str(x.get('title', '')) for x in hist])
+            rec['score'] = cs['tree']
+            rec['shown'] = sorted(range(len(cs['tree'])), key=lambda i: (-cs['tree'][i], i))[:a.shortlist]
+        rec['prompts'] = {m: mode_prompt(m, rec, a.template) for m in modes}
+        prepared.append(rec)
+    if not prepared:
+        print('[RESUME] no pending users', flush=True)
+        return
+    ex = prepared[0]
+    (run_dir / 'prompt_example.txt').write_text(
+        '\n'.join([f'Dataset: {ds}', f'User: {ex["user_id"]}'] +
+                  sum(([f'\n{"=" * 18} {m} {"=" * 18}', p] for m, p in ex['prompts'].items()), [])) + '\n',
+        encoding='utf8')
     if a.prompts_only:
-        print(f'[PROMPTS-ONLY] {run_dir}/prompt_example.txt; LLM reranking skipped')
+        print(f'[PROMPTS-ONLY] {run_dir}/prompt_example.txt', flush=True)
         return
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
-    ranker=LocalQwenRanker(a.model,a.max_seq_length,a.load_in_4bit,
-                           a.rank_max_new_tokens,a.temperature,a.seed)
-    ranked_by_mode={}
-    for mode in modes:
-        print(f'[RANK] {mode}: {len(prepared)} users; batch={a.llm_batch_size}',flush=True)
-        jobs=[{'prebuilt_prompt':rec['prompts'][mode],'candidate_items':rec['candidate_items']}
-              for rec in prepared]
-        ranked_by_mode[mode]=ranker.rank_jobs(jobs,batch_size=a.llm_batch_size,
-                                              call_type=mode,max_retries=0)
-    for i,rec in enumerate(tqdm(prepared,desc='Save rankings',unit='user')):
-        ranks={}
-        for mode in modes:
-            ordered,meta=ranked_by_mode[mode][i]
-            ranks[mode]={'ranked_item_ids':ordered,'target_rank':target_rank(ordered,rec['targets'][0]),**meta}
-        row={'schema_version':SCHEMA_VERSION,'rank_prompt_version':RANK_PROMPT_VERSION,
-             'run_dir':str(run_dir),'user_id':rec['user_id'],
-             'ground_truth_item_ids':rec['targets'],'candidate_item_ids':rec['candidate_ids'],
-             'candidate_label_map':{f'C{k:02d}':iid for k,iid in enumerate(rec['candidate_ids'],1)},
-             'history_items':rec['history_items'],
-             'latest_observed_behavior':rec['latest_behavior'],
-             'recent3_observed_behaviors':rec['recent3_behaviors'],
-             'guidance':rec['hows'],'guidance_audit':rec['guidance_metadata'],
-             'tree_result':rec['tree_result'],'state_mappings':rec['state_mappings'],
-             'tree_query_state_suffix':rec['tree_query_state_suffix'],'rankings':ranks}
-        append_jsonl(path,row)
+    if RANKER_FACTORY is not None:  # tests
+        ranker = RANKER_FACTORY(a)
+    else:
+        import torch
+        from bt4rec.llm.ranker import LocalQwenRanker
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ranker = LocalQwenRanker(a.model, a.max_seq_length, a.load_in_4bit, a.rank_max_new_tokens, a.temperature,
+                                 a.seed)
+    ranked = {}
+    for m in modes:
+        print(f'[RANK] {m}: {len(prepared)} users; batch={a.llm_batch_size}', flush=True)
+        jobs = [{'prebuilt_prompt': r['prompts'][m],
+                 'candidate_items': ([r['candidate_items'][i] for i in r['shown']] if m == 'tree'
+                                     else r['candidate_items'])} for r in prepared]
+        ranked[m] = ranker.rank_jobs(jobs, batch_size=a.llm_batch_size, call_type=m, max_retries=0)
+    for i, rec in enumerate(prepared):
+        ranks = {}
+        for m in modes:
+            ordered, meta = ranked[m][i]
+            if m == 'tree':
+                # the LLM's order over the shortlist, then the remaining candidates by the tree score
+                sub = [rec['candidate_ids'][j] for j in rec['shown']]
+                head = list(dict.fromkeys(sub[k - 1] for k in (meta.get('parsed_candidate_order_1based') or [])
+                                          if 1 <= k <= len(sub)))
+                rest = sorted((j for j, x in enumerate(rec['candidate_ids']) if x not in set(head)),
+                              key=lambda j: (-rec['score'][j], j))
+                ordered = head + [rec['candidate_ids'][j] for j in rest]
+                meta = {**meta, 'fill': 'tree_score_order', 'shown': len(sub), 'returned': len(head)}
+            ranks[m] = {'ranked_item_ids': ordered, 'target_rank': target_rank(ordered, rec['targets'][0]), **meta}
+        append_jsonl(path, {'schema_version': SCHEMA_VERSION, 'rank_prompt_version': RANK_PROMPT_VERSION,
+                            'user_id': rec['user_id'], 'ground_truth_item_ids': rec['targets'],
+                            'candidate_item_ids': rec['candidate_ids'], 'history_items': rec['history_items'],
+                            'latest_observed_behavior': rec.get('latest_behavior'), 'how_v2': rec.get('how'),
+                            'tree_shortlist': rec.get('shown'), 'rankings': ranks})
 
-    rows=[r for r in read_jsonl(path) if r.get('schema_version')==SCHEMA_VERSION
-          and r.get('rank_prompt_version')==RANK_PROMPT_VERSION]
-    counts=Counter(str(r.get('user_id')) for r in rows)
-    if any(v!=1 for v in counts.values()) or set(counts)!=set(users):
-        raise ValueError(f'Unexpected completed cohort/multiple rows; users={len(counts)}, expected={len(users)}')
-    metric_all={mode:aggregate_mode(rows,mode,False) for mode in modes}
-    metric_complete={mode:aggregate_mode(rows,mode,True) for mode in modes}
-    # Paired view: users whose ranking was parse-complete in EVERY mode, so all
-    # modes are compared on the same subset (metrics_complete_only is per mode).
-    metric_complete_paired=aggregate_complete_intersection(rows,modes)
-    significance=({mode:paired_bootstrap(rows,mode,REFERENCE_MODE,seed=a.seed)
-                   for mode in modes if mode!=REFERENCE_MODE} if REFERENCE_MODE in modes else {})
-    parse_quality={}
-    for mode in modes:
-        recs=[r.get('rankings',{}).get(mode) for r in rows]
-        good=[r for r in recs if isinstance(r,dict)]
-        parse_quality[mode]={'rows':len(good),'parse_complete_count':sum(bool(r.get('parse_complete')) for r in good),
-                             'parse_complete_rate':sum(bool(r.get('parse_complete')) for r in good)/len(good) if good else None}
-    deltas={mode:metric_gain(metric_all[mode],metric_all.get(REFERENCE_MODE))
-            for mode in modes if mode!=REFERENCE_MODE} if REFERENCE_MODE in modes else {}
-    if 'tree_v2' in modes and 'tree' in modes:
-        deltas['tree_v2_minus_tree']=metric_gain(metric_all['tree_v2'],metric_all['tree'])
-    cost=comemtree_cost(a,rows,modes,users,test_cache)
-    dump_json(run_dir/'cost_summary.json',cost)
-    summary={'schema_version':SCHEMA_VERSION,'rank_prompt_version':RANK_PROMPT_VERSION,
-             'dataset':a.dataset,'modes':modes,'num_users':len(users),
-             'metrics':metric_all,'metrics_complete_only':metric_complete,
-             'metrics_complete_paired':metric_complete_paired,
-             'reference_mode':REFERENCE_MODE,
-             'paired_bootstrap_vs_reference':significance,
-             'differences':deltas,'parse_quality':parse_quality,
-             'tree_context_order_counts':dict(Counter(str(r.get('tree_result',{}).get('matched_order')) for r in rows)),
-             'tree_root_fallback_count':sum(r.get('tree_result',{}).get('matched_order')==0 for r in rows),
-             'ranking_llm':ranker.stats(), 'cost_by_mode':cost['by_mode'],
-             'frozen_protocol':audit,'tree_provenance':prov,
-             'run_dir':str(run_dir),'config':vars(a)}
-    dump_json(run_dir/'summary.json',summary)
-    print('[RESULTS]',json.dumps({'metrics':metric_all,'differences':deltas,
-                                   'parse_quality':parse_quality},ensure_ascii=False,indent=2))
-    print(f'Rankings: {path}\nSummary: {run_dir/"summary.json"}')
+    rows = [r for r in read_jsonl(path) if r.get('schema_version') == SCHEMA_VERSION]
+    counts = Counter(str(r['user_id']) for r in rows)
+    if any(v != 1 for v in counts.values()) or set(counts) != set(users):
+        raise ValueError(f'Unexpected completed cohort: users={len(counts)}, expected={len(users)}')
+    metric_all = {m: aggregate_mode(rows, m, False) for m in modes}
+    both = set(modes) == set(MODES)
+    summary = {'schema_version': SCHEMA_VERSION, 'rank_prompt_version': RANK_PROMPT_VERSION, 'dataset': ds,
+               'modes': modes, 'num_users': len(users), 'template': a.template, 'shortlist': a.shortlist,
+               'metrics': metric_all, 'metrics_complete_only': {m: aggregate_mode(rows, m, True) for m in modes},
+               'tree_minus_native': metric_gain(metric_all['tree'], metric_all['native']) if both else None,
+               'paired_bootstrap_tree_vs_native': (paired_bootstrap(rows, 'tree', 'native',
+                                                                    metrics=('NDCG@1', 'NDCG@5', 'Hit@5'),
+                                                                    seed=a.seed) if both else None),
+               'parse_complete_rate': {m: sum(bool(r['rankings'][m].get('parse_complete')) for r in rows) / len(rows)
+                                       for m in modes},
+               'ranking_llm': ranker.stats(), 'config': config, 'run_dir': str(run_dir)}
+    dump_json(run_dir / 'summary.json', summary)
+    print('[RESULTS]', json.dumps({m: {k: round(v, 4) for k, v in (metric_all[m] or {}).items()
+                                       if k in ('NDCG@1', 'NDCG@5', 'Hit@5')} for m in modes}, indent=2))
+    print(f'Rankings: {path}\nSummary: {run_dir / "summary.json"}')
 
-if __name__ == "__main__":
+
+if __name__ == '__main__':
     main()
