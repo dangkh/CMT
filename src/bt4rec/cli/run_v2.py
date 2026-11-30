@@ -17,7 +17,6 @@ Modes (--modes)
   how2_tree        CoMemTree: the top-k candidates by the CoMemTree score, LISTED BEST FIRST
   how2_global      same prompt, order 0 score (global next-state distribution: transfer, no user state)
   how2_latest      same prompt, score of the user's own last state (no collaboration)
-  how2_state_text  ablation: the top-3 predicted next states written as text, all 20 candidates, frozen order
 The three shortlist modes differ ONLY in the score that orders the shortlist. After the LLM ranks the
 shortlist, the remaining candidates follow in the same score order.
 
@@ -46,13 +45,13 @@ from bt4rec.data.behavior_cache import latest_behavior_view, load_precomputed_be
 from bt4rec.data.candidates import get_candidates_for_user, load_candidate_file
 from bt4rec.data.items import as_str_list, get_item_info, normalize_items
 from bt4rec.eval.metrics import aggregate_mode, metric_gain, paired_bootstrap, target_rank
-from bt4rec.ranking.prompts import controlled_hist_prompt, controlled_prompt, ordered_shortlist_prompt, state_text_prompt
+from bt4rec.ranking.prompts import controlled_hist_prompt, controlled_prompt, ordered_shortlist_prompt
 
 SCHEMA_VERSION = 'bt4rec_comemtree_how_v2_v1'
 RANK_PROMPT_VERSION = 'comemtree_how_v2_list_v1'
-MODES = ('how2', 'how2_tree', 'how2_global', 'how2_latest', 'how2_state_text')
+MODES = ('how2', 'how2_tree', 'how2_global', 'how2_latest')
 SHORTLIST_SOURCE = {'how2_tree': 'tree', 'how2_global': 'tree0', 'how2_latest': 'latest'}
-SCORE_MODES = frozenset(SHORTLIST_SOURCE) | {'how2_state_text'}
+SCORE_MODES = frozenset(SHORTLIST_SOURCE)
 RANKER_FACTORY = None  # tests: callable(args) -> object with rank_jobs() / stats()
 
 
@@ -94,8 +93,6 @@ def mode_prompt(mode: str, rec: dict, template: str) -> str:
         return build(h, c, latest, how)
     if mode in SHORTLIST_SOURCE:
         return ordered_shortlist_prompt(h, [c[i] for i in rec['shown'][mode]], latest, how, template)
-    if mode == 'how2_state_text':
-        return state_text_prompt(h, c, latest, how, rec['predicted_states'], template)
     raise ValueError(f'Unknown mode {mode!r}')
 
 
@@ -118,12 +115,11 @@ def main(argv=None) -> None:
     users = load_user_ids_file(a.user_ids_file or cfg['eval_users'])[a.start_user:]
     if a.max_users > 0:
         users = users[:a.max_users]
-    scores, states = {}, {}
+    scores = {}
     if SCORE_MODES & set(modes):
         path = a.cand_scores or f'results/how_v2_scores_{ds}.json'
         obj = load_json(path)
         scores = obj['users']
-        states = {int(s['id']): s.get('text') for s in obj.get('states', [])}
         missing = [u for u in users if u not in scores]
         if missing:
             raise ValueError(f'{len(missing)} users have no candidate scores in {path} (first={missing[:3]})')
@@ -175,8 +171,6 @@ def main(argv=None) -> None:
                 if m in modes:
                     rec['scores'][m] = cs[key]
                     rec['shown'][m] = order(cs[key])[:a.shortlist]
-            rec['predicted_states'] = [{'behavior': states.get(int(s)), 'probability': round(float(p), 3)}
-                                       for s, p in cs.get('pred_states', [])]
         rec['prompts'] = {m: mode_prompt(m, rec, a.template) for m in modes}
         prepared.append(rec)
     if not prepared:

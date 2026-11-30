@@ -6,12 +6,11 @@ WHAT = the user's own latest observed semantic behavior (recommendation_behavior
        semantic_focus of the latest window; tree_v2: the latest 3 windows).
 HOW  = how that preference is expected to evolve: mechanism + scope +
        trajectory_signature of the next behavior state predicted by the collaborative
-       Tree (CoMemTree), or of another source in the ablation modes.
+       Tree (CoMemTree).
 
 Conditions (bt4rec.inference.constants)
 ---------------------------------------
-Main:      native, latest_what_only, latest_how_only, tree, tree_v2
-Ablation:  random_how_only, global_continuation, pmn, oracle
+native, latest_what_only, latest_how_only, tree, tree_v2
 
 Pipeline
 --------
@@ -23,8 +22,7 @@ precomputed test behaviors
 
 Guarantees
 ----------
-- No behavior generation at inference time; no test item enters a prompt
-  (except the explicitly diagnostic ``oracle`` mode).
+- No behavior generation at inference time; no test item enters a prompt.
 - Candidate order is loaded exactly from --candidate-file and never reshuffled.
 - Test behaviors are mapped with the SAME text/compatibility rule used to build the Tree;
   the mapping confidence filter follows the Tree metadata unless overridden.
@@ -72,17 +70,10 @@ from bt4rec.eval.metrics import (
     paired_bootstrap,
     target_rank,
 )
-from bt4rec.guidance.pmn import load_pmn_profiles, select_pmn_neighbours
-from bt4rec.guidance.sources import choose_random_how, how_only, load_oracle, read_train_how, tree_global_how
-from bt4rec.inference.audit import (
-    audit_profile_source_restrictions,
-    manifest_checkpoint,
-    validate_tree_provenance,
-)
-from bt4rec.inference.constants import (RANDOM_SOURCE_MODES, RANK_PROMPT_VERSION, REFERENCE_MODE, SCHEMA_VERSION,
-                                        TREE_MODES)
-from bt4rec.inference.inputs import resolve_inputs, resolve_source_files
-from bt4rec.llm.encoder import QwenEncoder
+from bt4rec.guidance.sources import how_only
+from bt4rec.inference.audit import manifest_checkpoint, validate_tree_provenance
+from bt4rec.inference.constants import RANK_PROMPT_VERSION, REFERENCE_MODE, SCHEMA_VERSION, TREE_MODES
+from bt4rec.inference.inputs import resolve_inputs
 from bt4rec.llm.ranker import RANK_SYSTEM_PROMPT, LocalQwenRanker
 from bt4rec.ranking.modes import mode_prompt, requested_modes
 from bt4rec.tree.query import ReverseBehaviorTree, latest_accepted_state_suffix
@@ -117,7 +108,7 @@ def comemtree_cost(a, rows, modes, users, test_cache):
         pass
     train_windows = None
     try:
-        tb = a.train_behaviors or str(Path(a.precomputed_behaviors).parent / 'train_shared.jsonl')
+        tb = str(Path(a.precomputed_behaviors).parent / 'train_shared.jsonl')
         with open(tb, encoding='utf8') as f:
             train_windows = sum(1 for line in f if line.strip())
     except Exception:
@@ -219,25 +210,10 @@ def parse_args() -> argparse.Namespace:
                    help="Continue results in explicit --run-dir (requires same frozen run configuration)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--modes", default="native,latest_what_only,latest_how_only,tree,tree_v2",
-                   help="Comma-separated conditions. Main: native, latest_what_only, latest_how_only, tree, "
-                        "tree_v2. Ablation: random_how_only, global_continuation, pmn (needs --pmn-summaries), "
-                        "oracle (needs --oracle-behaviors). All share history/candidates/parser.")
-    p.add_argument("--train-behaviors", default=None,
-                   help="TRAIN-only source behavior memory for random HOW; default precomputed/<dataset>/train_shared.jsonl")
-    p.add_argument("--source-user-ids-file", default=None,
-                   help="Optional source cohort whitelist; auto-uses protocol/train_users_1000.json if present")
-    p.add_argument("--exclude-all-eval-sources", action="store_true",
-                   help="Exclude ALL 1000 frozen eval users from random/PMN source pool (strict disjoint)")
+                   help="Comma-separated conditions: native, latest_what_only, latest_how_only, tree, tree_v2. "
+                        "All share history/candidates/parser.")
     p.add_argument("--require-user-disjoint-tree", action="store_true",
                    help="Fail if Tree metadata indicates any training/eval user overlap or lacks coverage metadata")
-    p.add_argument("--pmn-summaries", default=None,
-                   help="Preference profiles from bt4rec.cli.prepare_pmn (pmn mode)")
-    p.add_argument("--pmn-embedding-model", default="Qwen/Qwen3-Embedding-0.6B",
-                   help="Fixed PMN profile encoder; independent of Tree states and centroids")
-    p.add_argument("--oracle-behaviors", default=None,
-                   help="Future-aware target behavior cache; used ONLY for oracle mode")
-    p.add_argument("--allow-debug-pmn", action="store_true",
-                   help="Smoke-test only: accept debug/extractive preference profiles")
     return p.parse_args()
 
 
@@ -252,7 +228,6 @@ def main():
         print(f'[INFO] respect_mapping_filter={a.respect_mapping_filter} (from Tree metadata)', flush=True)
     modes = requested_modes(a.modes)
     set_seed(a.seed)
-    resolve_source_files(a,modes)
     items = normalize_items(load_json(a.items))
     sequences = {str(k):v for k,v in load_json(a.sequences).items()}
     test_cache = load_precomputed_behaviors(a.precomputed_behaviors)
@@ -273,30 +248,9 @@ def main():
         raise ValueError(f'--require-user-disjoint-tree failed: {prov}')
     audit = validate_frozen_users(users,sequences,frozen,test_cache,items,
                                   a.candidate_size,a.strict_cache_history)
-    train_allowed, forbidden_sources = audit_profile_source_restrictions(a,users,sequences,modes)
-    need_random = bool(RANDOM_SOURCE_MODES & set(modes))
-    train_how = (read_train_how(a.train_behaviors,train_allowed,forbidden_sources)
-                 if need_random else None)
-    # Every target needs at least one OTHER source user (self is always excluded).
-    # The legacy check required a source outside the eval cohort, which always
-    # failed under the frozen protocol where train_users == eval_users.
-    if need_random:
-        lacking=[u for u in users if not (set(train_how)-{u})]
-        if lacking:
-            raise ValueError(f'Random HOW lacks a distinct source user for {len(lacking)} targets, first={lacking[:5]}')
-    oracles = load_oracle(a.oracle_behaviors,users,sequences) if 'oracle' in modes else {}
-    pmn_targets,pmn_sources,pmn_audit = ({},[],{})
-    if 'pmn' in modes:
-        pmn_targets,pmn_sources,pmn_audit = load_pmn_profiles(
-            a.pmn_summaries,a.dataset,users,sequences,a.history_size,
-            train_allowed,forbidden_sources,a.allow_debug_pmn,train_how)
-
     info = {'dataset':a.dataset,'num_users':len(users),'candidate_size':a.candidate_size,
-            'history_size':a.history_size,'modes':modes,'tree_provenance':prov,
-            'frozen':audit,'pmn':pmn_audit,
-            'num_random_training_users':len(train_how) if train_how else None,
-            'oracle_cache_loaded':len(oracles),'all_eval_sources_excluded':a.exclude_all_eval_sources}
-    print('[ABLATION VALIDATION]',json.dumps(info,ensure_ascii=False,indent=2),flush=True)
+            'history_size':a.history_size,'modes':modes,'tree_provenance':prov,'frozen':audit}
+    print('[VALIDATION]',json.dumps(info,ensure_ascii=False,indent=2),flush=True)
     if a.validate_only:
         return
 
@@ -339,19 +293,6 @@ def main():
     try:
         mapped=vocab.map_users(behaviors_by_user)
         tree=ReverseBehaviorTree(a.tree_json,vocab)
-        global_how,global_audit=tree_global_how(tree)
-        neighbours={}
-        if 'pmn' in modes:
-            # PMN embeddings use a fixed pretrained model, never Tree centroids.
-            # Reuse the already-loaded instance ONLY when the model name matches.
-            if vocab.encoder.model_name == a.pmn_embedding_model:
-                neighbours=select_pmn_neighbours(vocab.encoder,pmn_targets,pmn_sources,pending)
-            else:
-                pmn_encoder=QwenEncoder(a.pmn_embedding_model,a.embedding_device,a.embedding_batch_size)
-                try:
-                    neighbours=select_pmn_neighbours(pmn_encoder,pmn_targets,pmn_sources,pending)
-                finally:
-                    pmn_encoder.release()
         prepared=[]
         for uid in tqdm(pending,desc='Prepare controlled guidance',unit='user'):
             seq=sequences[uid]
@@ -372,22 +313,11 @@ def main():
             metadata={}
             if 'latest_how_only' in modes:
                 hows['latest_how']=how_only(test_cache[uid]['generated_behaviors'][-1])
-            if need_random:
-                hows['random_how'],metadata['random_how']=choose_random_how(train_how,uid,a.seed)
-            if 'global_continuation' in modes:
-                hows['global_continuation']=global_how
-                metadata['global_continuation']=global_audit
             if TREE_MODES & set(modes):
                 hows['tree']=how_only(predicted[0])
                 metadata['tree']={'state_id':predicted[0]['state_id'],
                                   'probability':predicted[0].get('probability'),
                                   'support_user_count':predicted[0].get('support_user_count')}
-            if 'pmn' in modes:
-                hows['pmn']=neighbours[uid]['how']
-                metadata['pmn']={k:v for k,v in neighbours[uid].items() if k!='how'}
-            if 'oracle' in modes:
-                hows['oracle']=oracles[uid]
-                metadata['oracle']={'future_aware':True,'diagnostic_only':True}
             rec={'user_id':uid,'history_items':hist,'candidate_items':cmeta,
                  'candidate_ids':cand_ids,'targets':targets,
                  'latest_behavior':latest,'recent3_behaviors':recent3,'hows':hows,
@@ -412,11 +342,6 @@ def main():
             with (run_dir/'prompts_all.jsonl').open('w',encoding='utf8') as fo:
                 for rec in prepared:
                     fo.write(json.dumps({'user_id':rec['user_id'],'prompts':rec['prompts']},ensure_ascii=False)+'\n')
-        if 'pmn' in modes:
-            with (run_dir/'pmn_neighbors.jsonl').open('w',encoding='utf8') as fo:
-                for rec in prepared:
-                    fo.write(json.dumps({'user_id':rec['user_id'],
-                           **rec['guidance_metadata']['pmn']},ensure_ascii=False)+'\n')
     finally:
         vocab.release_encoder()
     if a.prompts_only:
@@ -435,7 +360,7 @@ def main():
               for rec in prepared]
         ranked_by_mode[mode]=ranker.rank_jobs(jobs,batch_size=a.llm_batch_size,
                                               call_type=mode,max_retries=0)
-    for i,rec in enumerate(tqdm(prepared,desc='Save ablation rankings',unit='user')):
+    for i,rec in enumerate(tqdm(prepared,desc='Save rankings',unit='user')):
         ranks={}
         for mode in modes:
             ordered,meta=ranked_by_mode[mode][i]
@@ -474,8 +399,6 @@ def main():
             for mode in modes if mode!=REFERENCE_MODE} if REFERENCE_MODE in modes else {}
     if 'tree_v2' in modes and 'tree' in modes:
         deltas['tree_v2_minus_tree']=metric_gain(metric_all['tree_v2'],metric_all['tree'])
-    if 'pmn' in modes and 'tree' in modes:
-        deltas['tree_minus_pmn']=metric_gain(metric_all['tree'],metric_all['pmn'])
     cost=comemtree_cost(a,rows,modes,users,test_cache)
     dump_json(run_dir/'cost_summary.json',cost)
     summary={'schema_version':SCHEMA_VERSION,'rank_prompt_version':RANK_PROMPT_VERSION,
@@ -489,8 +412,7 @@ def main():
              'tree_root_fallback_count':sum(r.get('tree_result',{}).get('matched_order')==0 for r in rows),
              'ranking_llm':ranker.stats(), 'cost_by_mode':cost['by_mode'],
              'frozen_protocol':audit,'tree_provenance':prov,
-             'pmnc':pmn_audit,'run_dir':str(run_dir),'config':vars(a),
-             'warning':'ORACLE uses held-out test information; diagnostic only, not deployable.'}
+             'run_dir':str(run_dir),'config':vars(a)}
     dump_json(run_dir/'summary.json',summary)
     print('[RESULTS]',json.dumps({'metrics':metric_all,'differences':deltas,
                                    'parse_quality':parse_quality},ensure_ascii=False,indent=2))

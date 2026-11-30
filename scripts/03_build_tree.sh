@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Collaborative reverse behaviour Tree from train_shared.jsonl (hyper-parameters: configs/tree.yaml).
 # Usage: bash scripts/03_build_tree.sh CDs      (TRAIN_BEHAVIORS=..., TREE_DIR=..., NUM_CLUSTERS=..., EXTRA_ARGS=...)
-# Ablations: EXTRA_ARGS="--cluster-mode constrained" | "--confidence-filter" | "--count-mode occurrence"
-#            EXTRA_ARGS="--include-users data/CDs/protocol/disjoint300_tree_users.json"
+# Options via EXTRA_ARGS, e.g. "--cluster-mode constrained" (the setting of trees/<DS>_1000_20_v2).
 source "$(dirname "$0")/_common.sh" "${1:-CDs}"
 SUB=""; [[ "${BACKEND:-gemma}" == qwen ]] && SUB="/qwen"
 TRAIN_BEHAVIORS="${TRAIN_BEHAVIORS:-$PRECOMP_DIR$SUB/train_shared.jsonl}"

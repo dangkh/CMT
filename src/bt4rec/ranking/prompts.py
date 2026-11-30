@@ -302,15 +302,3 @@ def ordered_shortlist_prompt(history_items, shortlist_items, latest, how, templa
             raise RuntimeError(f'ordered shortlist: prompt rule not found once: {old!r}')
         p = p.replace(old, new, 1)
     return p
-
-
-STATE_TEXT_NOTE = ('predicted_next_behavior describes, without naming any item, how users in the same situation '
-                   'behave over their NEXT few items (most likely first, with probability). Use it, together with the '
-                   'history, to judge which candidates fit that behavior.')
-
-
-def state_text_prompt(history_items, candidate_items, latest, how, predicted, template='hist'):
-    """Ablation: the predicted next states as text, all candidates in the frozen order."""
-    build = controlled_hist_prompt if template == 'hist' else controlled_prompt
-    return build(history_items, candidate_items, latest,
-                 {**how, 'predicted_next_behavior': predicted, 'behavior_note': STATE_TEXT_NOTE})

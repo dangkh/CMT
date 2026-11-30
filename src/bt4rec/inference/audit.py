@@ -4,8 +4,8 @@ import argparse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from bt4rec.common.io import file_sha256, load_json, load_user_ids_file
-from bt4rec.inference.constants import RANDOM_SOURCE_MODES, RANK_PROMPT_VERSION, SCHEMA_VERSION
+from bt4rec.common.io import load_json
+from bt4rec.inference.constants import RANK_PROMPT_VERSION, SCHEMA_VERSION
 
 
 def validate_tree_provenance(args: argparse.Namespace, cohort: Sequence[str]) -> Dict[str, Any]:
@@ -83,32 +83,16 @@ def validate_tree_provenance(args: argparse.Namespace, cohort: Sequence[str]) ->
     }
 
 
-def audit_profile_source_restrictions(args, users, sequences, modes):
-    allowed = set(load_user_ids_file(args.source_user_ids_file)) if args.source_user_ids_file else None
-    if allowed is not None and not allowed:
-        raise ValueError('Source cohort file empty')
-    full_eval = set(load_user_ids_file(args.user_ids_file))
-    forbidden = full_eval if args.exclude_all_eval_sources else set()
-    if RANDOM_SOURCE_MODES & set(modes) or 'pmn' in modes:
-        print('[SOURCE] train_cohort=', len(allowed) if allowed is not None else 'unrestricted',
-              ' eval_excluded=',len(forbidden), ' source/eval overlap prohibited self-match always',flush=True)
-    return allowed, forbidden
-
-
 def manifest_checkpoint(args, modes, users):
     files = {
         'candidate_file':args.candidate_file, 'behavior_cache':args.precomputed_behaviors,
         'tree_json':args.tree_json, 'states_json':args.states_json,
         'sequences':args.sequences, 'user_ids_file':args.user_ids_file,
-        'train_behaviors':args.train_behaviors if RANDOM_SOURCE_MODES & set(modes) else None,
-        'pmn_summaries':args.pmn_summaries if 'pmn' in modes else None,
-        'oracle_behaviors':args.oracle_behaviors if 'oracle' in modes else None,
-        'source_user_ids_file':args.source_user_ids_file,
     }
     return {'schema':SCHEMA_VERSION,'prompt_version':RANK_PROMPT_VERSION,'dataset':args.dataset,
             'users':users,'modes':modes, 'history_size':args.history_size,
             'tree_max_query_order':args.tree_max_query_order,'top_next':args.top_next,
-            'model':args.model,'pmn_embedding_model':args.pmn_embedding_model,
+            'model':args.model,
             'llm_batch_size':args.llm_batch_size,
             'rank_max_new_tokens':args.rank_max_new_tokens,'temperature':args.temperature,
             'candidate_size':args.candidate_size,'seed':args.seed,
@@ -117,10 +101,6 @@ def manifest_checkpoint(args, modes, users):
             'cluster_text_field':args.cluster_text_field,'embedding_model':args.embedding_model,
             'embedding_batch_size':args.embedding_batch_size,'max_seq_length':args.max_seq_length,
             'load_in_4bit':args.load_in_4bit,'strict_cache_history':args.strict_cache_history,
-            'exclude_all_eval_sources':args.exclude_all_eval_sources,
             'require_user_disjoint_tree':args.require_user_disjoint_tree,
             'files':{k:str(Path(v).resolve()) if v else None for k,v in files.items()},
-            'external_file_hashes':{
-                k:file_sha256(files[k]) for k in ('train_behaviors','pmn_summaries',
-                    'oracle_behaviors','source_user_ids_file') if files[k] is not None},
             }

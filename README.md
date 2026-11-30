@@ -1,17 +1,25 @@
 # CoMemTree
 ![CoMemTree Overview](pipeline.png)
-Collaborative behaviour memory tree for LLM-based sequential recommendation.
 
-An LLM ranker scores the next item of a user from two pieces of behaviour evidence:
+Collaborative behaviour memory for LLM-based sequential recommendation.
 
-- **WHAT**: what the user currently prefers. This is the semantic behaviour of the user's
-  latest interaction window (`recommendation_behavior` + `semantic_focus`).
-- **HOW**: how that preference is expected to evolve. This is the `mechanism`, `scope` and
-  `trajectory_signature` of the next behaviour state predicted by a collaborative
-  reverse suffix Tree, learned from the behaviour sequences of training users.
+A user's recent items are cut into 3-item windows, and one LLM call per window describes the behaviour in it:
+**WHAT** the user prefers, and **HOW** the preference moves (a behaviour pattern without content names).
+Windows are grouped into behaviour states, and a reverse suffix tree learns from many users which state tends
+to come next. At test time an LLM ranker (Qwen2.5-7B-Instruct) ranks 20 frozen candidates with one call per user,
+helped by the user's own behaviour and by what similar users did next.
 
-Behaviour memories are extracted once, offline (one LLM call per 3-item window). Inference
-uses one ranking call per user.
+The repository has two versions of the method:
+
+| | HOW v1 (paper) | HOW v2 |
+|---|---|---|
+| HOW of a window | mechanism / scope / trajectory of the 3 window items | for every window item: which earlier items it continues and on which aspect (series, platform, genre, ...), and what it opens; the earlier history is shown to the extractor |
+| States and tree | embeddings of the HOW text, K-means (K = 50), reverse suffix tree | content-free HOW vectors, K-means (K and tree order chosen on validation users), reverse suffix tree |
+| Use in the ranker | the predicted next HOW as text in the prompt | candidates scored by the predicted next state, shortlist listed best first |
+| Run with | `scripts/01` ... `scripts/04` | `scripts/01`, then `scripts/05_comemtree_v2.sh` |
+
+Both versions use the same data, protocol, extraction LLM (Gemma-3-4B-it) and ranking LLM, and the same number
+of LLM calls (one per window offline, one per user and mode online).
 
 ## Installation
 
@@ -20,343 +28,245 @@ pip install -e .            # or: export PYTHONPATH=$PWD/src
 pip install -e .[gpu]       # torch, transformers, sentence-transformers, unsloth
 ```
 
+Run every command from the repository root. The extraction and ranking steps need one GPU (24 GB is enough);
+the HOW v2 tree and scoring step runs on CPU.
+
 ## Data
 
-Each dataset lives in `data/<dataset>/` (`CDs`, `Video_Games`, `Books`, `ML`). Three input files are needed;
-everything else is generated.
+Each dataset lives in `data/<dataset>/` (`CDs`, `Video_Games`, `Books`, `ML`). Three input files are needed:
 
 | File | Content |
 |---|---|
-| `items.json` | `{item_id: {...}}`. Required: a non-empty `title`. Used when present: `main_cat` or `category` / `categories` (string, list, or list of lists), `description` (string or list), `brand` / `artist` / `author`. |
-| `user_sequences.json` | `{user_id: {"train": [item_id, ...], "test": [item_id]}}`. `train` is chronological (oldest first); `test` holds the one held-out next item. Other fields (e.g. `val`) are ignored. |
-| `user_negatives.json` | `{user_id: {"test_neg": [item_id, ...]}}` (also accepted: `test_negatives`, `negatives`, `negative_items`, or a plain list). Pool of items the user did not interact with, used to build the candidate lists. |
-
-Example:
+| `items.json` | `{item_id: {...}}`. Required: a non-empty `title`. Used when present: `main_cat` or `category` / `categories` (string, list or list of lists), `description` (string or list), `brand` / `artist` / `author`. |
+| `user_sequences.json` | `{user_id: {"train": [item_id, ...], "test": [item_id]}}`. `train` is in time order (oldest first); `test` is the one held-out next item. |
+| `user_negatives.json` | `{user_id: {"test_neg": [item_id, ...]}}`: items the user did not interact with, used to build the candidate lists. |
 
 ```json
 items.json            {"B00004": {"title": "Halo 3 - Xbox 360", "main_cat": "Video Games",
-                                  "categories": [["Video Games", "Xbox 360", "Games"]], "description": ["..."]}}
+                                  "categories": [["Video Games", "Xbox 360", "Games"]]}}
 user_sequences.json   {"A1B2C3": {"train": ["B00001", "B00002", "B00003"], "test": ["B00004"]}}
 user_negatives.json   {"A1B2C3": {"test_neg": ["B00107", "B00233", "..."]}}
 ```
 
-`bash scripts/01_prepare_protocol.sh <dataset>` then writes the frozen protocol to `data/<dataset>/protocol/`
-(the input files are never modified):
+Step 1 of the pipeline writes the frozen protocol to `data/<dataset>/protocol/`:
+`eval_users_1000.json` (the 1000 evaluation users), `train_users_1000.json` (the same ids: only `train` events
+are ever observed), `user_candidates_testpool1000_seed42.json` (`{user_id: {"target": [test_item], "candidates":
+[20 item ids]}}`: the test item and 19 negatives, in a fixed order) and `frozen_protocol_summary.json`.
 
-| File | Content |
-|---|---|
-| `eval_users_{100,300,500,1000}.json` | evaluation users (nested lists; the 1000-user list is the default cohort) |
-| `train_users_{...}.json` | the same user ids (the protocol has no validation split; only `train` events are observed) |
-| `user_candidates_testpool1000_seed42.json` | `{user_id: {"target": [test_item], "candidates": [20 item ids]}}`: the test item plus 19 negatives with real titles, in a fixed shuffled order |
-| `frozen_protocol_summary.json` | counts and rejection reasons |
+Behaviour memories go to `precomputed/`, Trees to `trees/`, scores and runs to `results/`. Dataset paths are set
+in `configs/datasets/<dataset>.yaml`. Books uses the item title only (the information the baselines get).
 
-Behaviour memories (`precomputed/`), Trees (`trees/`) and runs (`results/`) are generated by the pipeline below.
-Books uses only the item title (the information the baselines get).
-
-## Repository layout
-
-```
-configs/            dataset presets (configs/datasets/*.yaml) and Tree hyper-parameters (configs/tree.yaml)
-scripts/            pipeline wrappers 01_ ... 05_ (HOW v1), 06_comemtree_v2.sh (HOW v2) and analysis scripts
-src/bt4rec/
-  data/        frozen protocol, items, candidates, behaviour cache
-  behavior/    window construction and behaviour extraction (gemma / qwen backends; how_v2.py = HOW v2)
-  tree/        memories, embeddings, clustering, state assignment, Tree builder and query
-               (comemtree_v2.py = HOW v2 states, state tree and candidate scoring)
-  llm/         Qwen3 sentence encoder, Qwen2.5 list ranker
-  ranking/     prompts, ranking conditions (modes), output parser
-  guidance/    HOW sources for the ablations (random, Tree root, PMN, oracle); attrs.py = item facts for HOW v2
-  eval/        metrics (+ paired bootstrap), cost accounting
-  cli/         prepare_protocol, precompute, build_tree, prepare_pmn, prepare_oracle, run,
-               score_tree_v2 + run_v2 (CoMemTree with HOW v2)
-baseline/           LLMRank (native), i2Agent, MemRec, aMem4Rec, A-LLMRec, SASRec / LightGCN
-tests/              unit tests on synthetic data (no GPU)
-```
-
-## Pipeline
+## Quick start (local machine)
 
 ```bash
-bash scripts/01_prepare_protocol.sh CDs                                  # frozen users / candidates
-CUDA_VISIBLE_DEVICES=0 bash scripts/02_precompute_behavior.sh CDs run    # behaviour memories (offline)
-CUDA_VISIBLE_DEVICES=0 bash scripts/03_build_tree.sh CDs                 # collaborative Tree
-CUDA_VISIBLE_DEVICES=0 bash scripts/05_run_ablation.sh CDs main          # ranking
+export PYTHONPATH="$(pwd)/src"
+DS=Video_Games                                    # CDs | Video_Games | Books | ML
+
+# 1. frozen protocol (CPU, once per dataset)
+bash scripts/01_prepare_protocol.sh $DS
 ```
 
-CoMemTree with HOW v2 has its own wrapper, `scripts/06_comemtree_v2.sh` (see the section below).
-
-Datasets: `CDs`, `Video_Games`, `ML`, `Books`. Every CLI has `--help`, for example
-`python -m bt4rec.cli.run --help`. Set `DRY_RUN=1` to print the commands without running them.
-
-The equivalent direct call for the ranking step:
+### CoMemTree with HOW v2
 
 ```bash
-python -m bt4rec.cli.run --dataset CDs --modes native,latest_what_only,latest_how_only,tree,tree_v2
+# 2. HOW v2 memories: one Gemma call per 3-item window of the 1000 users (GPU, a few hours)
+bash scripts/05_comemtree_v2.sh $DS plan          # how many windows will be extracted (no GPU)
+CUDA_VISIBLE_DEVICES=0 bash scripts/05_comemtree_v2.sh $DS precompute
+# 3. behaviour states, collaborative tree and candidate scores (CPU, a few minutes)
+bash scripts/05_comemtree_v2.sh $DS score
+# 4. ranking (GPU, about 30 min per mode for 1000 users)
+bash scripts/05_comemtree_v2.sh $DS prompts       # check the prompts of 10 users, no LLM
+CUDA_VISIBLE_DEVICES=0 bash scripts/05_comemtree_v2.sh $DS main
 ```
 
-## Ranking conditions (`--modes`)
+Results: `results/comemtree_v2/<run>/summary.json`. The extraction step can be skipped if the HOW v2 memories
+are provided (`precomputed/<DS>_how_v2/train_shared.jsonl` and `test_shared.jsonl`).
 
-All conditions share the same history (20 train items; 30 for ML), the same 20 frozen
-candidates, the same output format (a JSON list of candidate labels) and the same parser.
-They differ only in section 2 (WHAT) and section 3 (HOW) of the prompt.
+### CoMemTree with HOW v1 (paper)
 
-| Mode | WHAT | HOW | |
-|---|---|---|---|
-| `native` | – | – | history and candidates only (LLMRank) |
-| `latest_what_only` | latest window | – | reference condition in `summary.json` |
-| `latest_how_only` | – | latest window | |
-| `tree` | latest window | Tree prediction | **CoMemTree** |
-| `tree_v2` | latest 3 windows | Tree prediction | **CoMemTree v2** |
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/02_precompute_behavior.sh $DS run    # HOW v1 memories (GPU)
+CUDA_VISIBLE_DEVICES=0 bash scripts/03_build_tree.sh $DS                  # states and Tree (GPU for the embeddings)
+CUDA_VISIBLE_DEVICES=0 bash scripts/04_rank.sh $DS main                   # ranking
+```
 
-Ablation of the HOW source:
+Results: `results/comemtree/<run>/summary.json`.
 
-| Mode | WHAT | HOW |
+Every script prints the command it runs (`[CMD] ...`); `DRY_RUN=1` prints without running. Every CLI has
+`--help`, e.g. `python -m bt4rec.cli.run_v2 --help`.
+
+## Running on a PBS cluster (qsub)
+
+The same scripts run inside a job. Each job below asks for one GPU; adapt the queue, resources and environment
+lines to your cluster.
+
+```bash
+cd /path/to/CMT && mkdir -p logs
+DS=Video_Games
+
+job() {   # [DEP=<jobid>:<jobid>] job <name> <walltime> <command ...>   -> prints the job id
+  qsub -q small_gpuq -l select=1:ncpus=8:ngpus=1:mem=32gb -l walltime=$2 -N $1 -j oe -o logs/ \
+       ${DEP:+-W depend=afterok:$DEP} -v CMD="${*:3}",REPO="$PWD" <<'EOF'
+cd "$REPO"
+source ~/miniconda3/bin/activate && conda activate Astar      # your environment
+export PYTHONPATH=$PWD/src
+# pick the least used GPU when the scheduler does not set CUDA_VISIBLE_DEVICES
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | sort -t, -k2 -n | head -1 | cut -d, -f1)}
+eval "$CMD"
+EOF
+}
+
+# HOW v2 memories in two parallel parts, then a short merge job that writes train/test
+A=$(job how2_p0 04:00:00 SHARD=0/2 bash scripts/05_comemtree_v2.sh $DS precompute)
+B=$(job how2_p1 04:00:00 SHARD=1/2 bash scripts/05_comemtree_v2.sh $DS precompute)
+M=$(DEP=$A:$B job how2_merge 01:00:00 bash scripts/05_comemtree_v2.sh $DS precompute)
+
+# after the merge job: scores on the login node (CPU), then the ranking job
+bash scripts/05_comemtree_v2.sh $DS score
+job how2_rank 03:00:00 RUN_DIR=results/comemtree_v2/${DS}_main bash scripts/05_comemtree_v2.sh $DS main
+
+# HOW v1 in the same way, e.g.
+# job how1_rank 03:00:00 bash scripts/04_rank.sh $DS main
+
+qstat -u $USER                                       # job status
+grep -nE "Traceback|Error" logs/*.OU | tail          # check the logs before reading results
+```
+
+A job that stops early can be submitted again with the same command: extraction resumes from its cache, and the
+ranking resumes when the same `RUN_DIR` is given (`EXTRA_ARGS=--resume`).
+
+## Ranking modes
+
+All modes share the history (the last 20 `train` items; 30 for ML), the 20 frozen candidates, the output format
+(a JSON list of candidate labels C01..C20) and the parser.
+
+**HOW v1** (`bt4rec.cli.run`, `scripts/04_rank.sh`, `MODES=...`):
+
+| Mode | WHAT in the prompt | HOW in the prompt |
 |---|---|---|
-| `random_how_only` | – | random training user |
-| `global_continuation` | latest window | most frequent continuation at the Tree root (same for every user) |
-| `pmn` | latest window | preference-matched neighbour users (`scripts/04_prepare_baselines.sh CDs pmn`) |
-| `oracle` | latest window | derived from the held-out test item: upper bound, diagnostic only (`... CDs oracle`) |
+| `native` | – | – (history and candidates only, LLMRank) |
+| `latest_what_only` | latest window | – |
+| `latest_how_only` | – | latest window |
+| `tree` | latest window | Tree prediction (**CoMemTree**) |
+| `tree_v2` | latest 3 windows | Tree prediction |
 
-## CoMemTree with HOW v2
+**HOW v2** (`bt4rec.cli.run_v2`, `scripts/05_comemtree_v2.sh`, `MODES=...`). Every prompt shows the WHAT and the
+HOW v2 of the user's latest window. The three shortlist modes use the same prompt and differ only in the score
+that orders the shortlist:
 
-HOW v2 changes what a behaviour memory records and how the collaborative memory reaches the ranker. The
-framework is unchanged: one LLM call per non-overlapping 3-item window, behaviour states, a reverse suffix
-tree over the state sequences of many users, and one ranking call per user.
-
-**1. HOW v2 of a window** (`bt4rec/behavior/how_v2.py`). The window prompt still describes only the 3 window
-items, but it also shows the user's earlier history as reference. For every window item it records which
-earlier items it continues and on which aspect (series, creator, platform, genre, item type, ...), how far back
-(latest / recent / earlier), and which new aspect it opens (complementary / adjacent / unrelated). Aspects that
-item metadata gives are detected by code (`bt4rec/guidance/attrs.py`) and passed to Gemma as facts; Gemma adds
-only what metadata misses. Each memory keeps the WHAT view (`recommendation_behavior`, `semantic_focus`) and
-`how_steps` (item ids, so it can be shown with the ranker's own history numbers and titles).
-
-**2. Behaviour states and collaborative memory** (`bt4rec/tree/comemtree_v2.py`). A window becomes a
-content-free vector (per aspect: continues the latest / recent / earlier items, opens it; relation of opened
-aspects; no link), clustered by K-means into K states. A reverse suffix tree over every user's window states
-stores the counts of the NEXT state; a query backs off to the parent node when a context has too little support.
-
-**3. Grounding the predicted state on the candidates.** Each state keeps the profile of code relation features
-of the first item of windows in that state (the item right after the previous window). A candidate is scored by
-how likely it opens a window of the behaviour that similar users show next, versus a random item:
-`log sum_s P(s | context) L_s(x) - log L_q(x)`. K, the tree order and the smoothing are chosen on validation
-users (20% of the users, their last train transition); every evaluation user is scored with its own
-transitions removed (leave-self-out).
-
-**4. Ranking** (`bt4rec/cli/run_v2.py`). The ranker sees the history, the WHAT of the latest window and the
-HOW v2 of the latest window. In the collaborative modes the top-10 candidates by score are listed best first
-(C01 = best) with a note that this order is a strong prior; the LLM may reorder them, and the other 10
-candidates follow in score order. The prior is passed through the listing order only: scores or rank tags
-written next to the candidates were misread by the ranker in our experiments.
-
-| Mode | Shortlist order (same prompt) | Role |
+| Mode | Candidates shown | Role |
 |---|---|---|
-| `how2` | none: 20 candidates, frozen order | LLM + HOW v2, no collaborative memory |
-| `how2_latest` | the user's own last state | latest state, no collaboration |
-| `how2_global` | order 0: global next-state distribution | transfer without the user's state |
-| `how2_tree` | CoMemTree (selected order) | **CoMemTree with HOW v2** |
-| `how2_state_text` | none: top-3 predicted states as text | ablation: the prediction in words, not grounded |
+| `how2` | all 20, frozen order | LLM + HOW v2, no collaborative memory |
+| `how2_latest` | top 10 by the user's own last state, best first | latest state, no collaboration |
+| `how2_global` | top 10 by the global next-state distribution | transfer from other users without the user's state |
+| `how2_tree` | top 10 by the collaborative tree, best first | **CoMemTree with HOW v2** |
 
-`--template hist` (default) makes the item history the primary evidence; `--template paper` keeps the HOW v1
-prompt, in which the latest WHAT is the semantic anchor.
+After the LLM ranks the shortlist, the other 10 candidates follow in the same score order. `TEMPLATE=hist`
+(default) makes the item history the primary evidence; `TEMPLATE=paper` keeps the HOW v1 prompt.
 
-### How HOW v2 is created
+## How HOW v2 works
 
-For each evaluation user, the last 20 `train` items (items without a title are skipped) are cut into
-non-overlapping windows of 3 items, oldest first; if the count is not a multiple of 3 the last window is the
-last 3 items. Every window gets ONE Gemma-3-4B call (greedy decoding); the held-out `test` item is never read.
+**Windows.** The last 20 `train` items of a user (items without a title are skipped) are cut into
+non-overlapping windows of 3 items, oldest first; if the count is not a multiple of 3, the last window is the last
+3 items. Each window gets one Gemma call; the held-out `test` item is never read.
 
-1. **Facts by code.** `bt4rec/guidance/attrs.py` reads the item metadata. Video_Games: platform, series
-   (franchise key from the title), creator (brand), genre, item type (game / accessory / console / digital
-   content). CDs: artist, genre and style from the categories. Books: series and format from the title only.
-   For every window item, code lists which earlier items (window or history) share each fact, e.g.
+**Extraction** (`bt4rec/behavior/how_v2.py`, `bt4rec/guidance/attrs.py`).
+
+1. Code reads item facts from the metadata. Video_Games: platform, series (from the title), brand, genre, item
+   type (game / accessory / console / digital content). CDs: artist, genre and style from the categories. Books:
+   series and format from the title. For each window item, code lists which earlier items share each fact, e.g.
    `#20: continues series of #12; new item type (first time)`.
-2. **Prompt.** `bt4rec/behavior/how_v2.py` builds one prompt per window:
-   `Earlier history (reference only, do NOT describe it)` (the items before the window, numbered #1..),
-   `Window to describe` (the 3 window items, numbered after the history), the code facts, and the task:
-   A) WHAT, a concrete description of the window's preference plus 3-8 semantic phrases;
-   B) HOW, for each window item which earlier items (by number only) it continues and on which aspect, and
-   which new aspect it opens with its relation (complementary / adjacent / unrelated). The facts are already
-   counted, so Gemma only adds aspects that metadata misses (e.g. use, era, edition, topic) and the relations.
-   Gemma answers in one compact JSON object:
-
-   ```json
-   {"recommendation_behavior": "...", "semantic_focus": ["..."],
-    "steps": [{"item": 19, "continues": [{"aspect": "use", "history_items": [17]}],
-               "opens": [{"aspect": "item type", "relation": "complementary", "history_items": [18]}]}],
-    "confidence": 0.8}
-   ```
-3. **Merge.** Code facts are authoritative for the code aspects; Gemma's answer adds only the other aspects and
-   the relation of every newly opened aspect (unknown relation = `new`). A truncated or malformed answer keeps
-   the code facts (and whatever complete steps can be salvaged), so the HOW stays valid.
-4. **Stored memory** (`train_shared.jsonl` per window, `test_shared.jsonl` per user): the WHAT view and
-   `how_steps`, one entry per window item with item ids instead of numbers, plus a content-free
-   `trajectory_signature` and mechanism / scope / direction on the HOW v1 taxonomy:
+2. The prompt shows the earlier history as reference (`#1 ... #17`), the 3 window items (`#18 ... #20`) and the
+   facts, and asks for A) WHAT: a concrete description of the window's preference and 3-8 phrases, and B) HOW: for
+   each window item, which earlier items (by number) it continues and on which aspect, and which new aspect it
+   opens with its relation (complementary / adjacent / unrelated). Gemma only adds what the facts miss.
+3. Code facts are kept as they are; Gemma's answer adds the other aspects and the relations. If the answer is
+   broken, the code facts are kept, so every window has a HOW.
+4. Stored per window (`train_shared.jsonl`) and per user (`test_shared.jsonl`):
 
    ```json
    "how_steps": [{"item_id": "B00004",
                   "continues": [{"aspect": "series", "ref_ids": ["B00001"], "gap": 3}],
-                  "opens": [{"aspect": "item type", "relation": "complementary"}]}],
-   "trajectory_signature": "continues series (recent); opens item type (complementary)"
+                  "opens": [{"aspect": "item type", "relation": "complementary"}]}]
    ```
-   `gap` is the distance to the nearest referenced item: 1 = latest, 2-3 = recent, more = earlier.
-5. **Use.** The ranker sees the `how_steps` of the user's latest window rendered with its own history numbers
-   and titles, e.g. `#20 "Halo 4": continues the series thread of #12 "Halo 3" (earlier); opens a new item type
-   (complementary)`. `score_tree_v2` turns the `how_steps` of every window into the state vector, and computes
-   the same code relations for every candidate (`item_steps`) to score it.
+   `gap` is the distance to the nearest referenced item (1 = latest, 2-3 = recent, more = earlier).
 
-### How to run
+**Collaborative memory and scores** (`bt4rec/tree/comemtree_v2.py`, `bt4rec.cli.score_tree_v2`).
 
-The commands assume the frozen protocol of `scripts/01_prepare_protocol.sh` and a GPU for the two LLM stages.
-`<DS>` is `CDs`, `Video_Games` or `Books`; HOW v2 memories go to `how_v2_dir` of
-`configs/datasets/<DS>.yaml` (default `precomputed/<DS>_how_v2`).
+1. Each window becomes a content-free vector: per aspect, whether its items continue the latest / recent / earlier
+   items or open the aspect; the relation of opened aspects; items with no link. K-means groups the vectors into
+   K behaviour states.
+2. A reverse suffix tree over every user's sequence of window states counts which state comes next; a context
+   with too little support backs off to its parent.
+3. Each state keeps how often the first item after a window in that state has each relation to the history.
+   A candidate's score is how likely it is under the predicted next states, compared with a random item.
+4. K, the tree order and the smoothing are chosen on validation users (20% of the users, their last train
+   transition). Each evaluation user is scored with its own transitions removed, so the scores come from other
+   users. The output is deterministic for a given `--seed`.
 
-```bash
-export PYTHONPATH="$(pwd)/src"
-DS=Video_Games
-
-# 1) HOW v2 memories (Gemma-3-4B, one call per 3-item window of the 1000 eval users; GPU)
-bash scripts/06_comemtree_v2.sh $DS plan                    # number of windows to extract, no GPU
-CUDA_VISIBLE_DEVICES=0 bash scripts/06_comemtree_v2.sh $DS precompute
-#    optional, in parallel on two GPUs / jobs, then one merge run that writes train/test:
-#    SHARD=0/2 bash scripts/06_comemtree_v2.sh $DS precompute   &   SHARD=1/2 bash scripts/06_comemtree_v2.sh $DS precompute
-#    bash scripts/06_comemtree_v2.sh $DS precompute
-
-# 2) states, collaborative tree and candidate scores (CPU, a few minutes)
-bash scripts/06_comemtree_v2.sh $DS score                   # -> results/how_v2_scores_<DS>.json
-
-# 3) ranking (Qwen2.5-7B-Instruct; GPU)
-bash scripts/06_comemtree_v2.sh $DS prompts                 # filled-in prompts of 10 users, no LLM
-CUDA_VISIBLE_DEVICES=0 bash scripts/06_comemtree_v2.sh $DS test   # 10 users
-CUDA_VISIBLE_DEVICES=0 bash scripts/06_comemtree_v2.sh $DS main   # 1000 users -> results/comemtree_v2/<run>/
-#    MODES=how2,how2_latest,how2_global,how2_tree,how2_state_text  SHORTLIST=10  TEMPLATE=hist|paper
-```
-
-The same steps without the wrapper:
-
-```bash
-python -m bt4rec.cli.precompute --dataset $DS --behavior-domain how_v2 --output-dir precomputed/${DS}_how_v2 \
-    --user-ids-file data/$DS/protocol/eval_users_1000.json --history-size 20 --window-size 3 --no-auto-existing-train
-python -m bt4rec.cli.score_tree_v2 --dataset $DS --pre precomputed/${DS}_how_v2
-python -m bt4rec.cli.run_v2 --dataset $DS --precomputed-behaviors precomputed/${DS}_how_v2/test_shared.jsonl \
-    --cand-scores results/how_v2_scores_$DS.json --modes how2,how2_latest,how2_global,how2_tree
-```
-
-Notes:
-
-- `precompute --behavior-domain how_v2` uses `--max-new-tokens 1024 --max-seq-length 3072` by default (the
-  answer lists every window item). The extraction cost is the same number of Gemma calls as HOW v1. Caches
-  written while the experiments ran (prompt version suffix `_threads_v1`, field `thread_steps`) are read as
-  HOW v2 without re-extraction.
-- `score_tree_v2` prints, for the scores alone (no LLM): the content-only control, latest state, order 0
-  (transfer) and order 1..3 (transition) with paired bootstrap differences, the next-state accuracy on the
-  validation users, and the learned states. It is deterministic for a given `--seed`.
-- `run_v2` writes `rankings.jsonl` (per user: the shown shortlist, the LLM output and the final ranking of every
-  mode), `summary.json` (Hit@K / NDCG@K / MRR per mode and paired bootstrap against `--reference-mode`,
-  default `how2_latest`) and `prompt_example.txt`.
-- Books has only titles (the information the baselines get); HOW v2 then has only the series / format facts that
-  titles carry, unless a title-tag file `data/Books/item_tags.json` is provided.
-
-## Tree settings (`configs/tree.yaml`)
-
-| Setting | Default | Ablation flag |
-|---|---|---|
-| State induction | global KMeans (K = 50) over the trajectory embeddings | `--cluster-mode constrained`: hard bucket by mechanism |
-| Assignment | every memory goes to its nearest state | `--confidence-filter`: reject low similarity or low margin assignments |
-| Transition counts | per-user normalised | `--count-mode occurrence` |
-| Query context | full Tree (`--tree-max-query-order 0`) | `--tree-max-query-order 1` / `2` (set on `run`) |
-
-Inference maps test behaviours with the same settings the Tree was built with, read from
-the Tree metadata. For example:
-
-```bash
-TREE_DIR=trees/CDs_1000_20_mech EXTRA_ARGS="--cluster-mode constrained" bash scripts/03_build_tree.sh CDs
-python -m bt4rec.cli.run --dataset CDs --tree-dir trees/CDs_1000_20_mech --modes tree,tree_v2
-```
-
-To build the Tree and evaluate on two disjoint groups of users:
-
-```bash
-python scripts/make_disjoint_split.py --dataset CDs --n 300
-TREE_DIR=trees/CDs_disjoint300 EXTRA_ARGS="--include-users data/CDs/protocol/disjoint300_tree_users.json" \
-  bash scripts/03_build_tree.sh CDs
-python -m bt4rec.cli.run --dataset CDs --tree-dir trees/CDs_disjoint300 --require-user-disjoint-tree \
-  --user-ids-file data/CDs/protocol/disjoint300_eval_users.json --max-users 300 --modes tree,tree_v2
-```
+**Ranking** (`bt4rec.cli.run_v2`). The prompt shows the HOW v2 of the latest window with the user's own history
+numbers and titles, e.g. `#20 "Halo 4": continues the series thread of #12 "Halo 3" (earlier)`. In the shortlist
+modes the note says the candidates are listed best first by collaborative memory and that the order is a strong
+prior the LLM may change.
 
 ## Outputs
 
-Each run writes the following files to `results/comemtree/<run>/`:
+`results/comemtree*/<run>/`:
 
-- `rankings.jsonl`: one row per user, with the evidence shown and, for every mode, the
-  ranking, `target_rank`, parse diagnostics and exact token counts
-- `summary.json`: metrics (Hit@K, NDCG@K, MRR) per mode, the differences and paired
-  bootstrap against `latest_what_only`, parse quality, and the configuration
-- `cost_summary.json`: LLM calls and tokens per user, and the number of memories
+- `summary.json`: Hit@K, NDCG@K, MRR per mode, differences and paired bootstrap against the reference mode
+  (`latest_what_only` for HOW v1, `how2_latest` for HOW v2), parse quality, configuration
+- `rankings.jsonl`: per user, the evidence shown and for every mode the ranking, `target_rank` and parse details
+  (HOW v2 also stores the shortlist shown)
 - `prompt_example.txt`: the filled-in prompt of every mode for one user
+- `cost_summary.json` (HOW v1): LLM calls and tokens per user, and the number of memories
 
-Cost of the offline behaviour extraction (tokenizer only, no GPU):
+`results/how_v2_scores_<DS>.json` holds the HOW v2 candidate scores (`tree`, `tree0` = global, `latest`,
+`tree1..3` = fixed orders) and the learned states. `score_tree_v2` also prints the scores alone (no LLM) with
+paired bootstrap differences.
 
-```bash
-python scripts/count_behavior_tokens.py --dataset CDs
+Extraction cost (tokenizer only, no GPU): `python scripts/count_behavior_tokens.py --dataset CDs`.
+Dataset statistics: `python scripts/dataset_stats.py --help`.
+
+## Repository layout
+
+```
+configs/      datasets/<dataset>.yaml (paths, history size), tree.yaml (HOW v1 Tree settings)
+scripts/      01_prepare_protocol.sh   frozen users and candidates
+              02_precompute_behavior.sh, 03_build_tree.sh, 04_rank.sh   CoMemTree with HOW v1
+              05_comemtree_v2.sh       CoMemTree with HOW v2 (plan | precompute | score | prompts | test | main)
+src/bt4rec/
+  data/       protocol, items, candidates, behaviour cache
+  behavior/   windows and behaviour extraction (gemma / qwen backends); how_v2.py = HOW v2
+  guidance/   attrs.py = item facts for HOW v2; sources.py = HOW shown to the ranker
+  tree/       HOW v1 states and Tree (builder, query, ...); comemtree_v2.py = HOW v2 states, tree and scores
+  llm/        Qwen3 sentence encoder, Qwen2.5 list ranker
+  ranking/    prompts, modes, output parser
+  eval/       metrics and paired bootstrap, cost accounting
+  cli/        prepare_protocol, precompute, build_tree, run (HOW v1), score_tree_v2, run_v2 (HOW v2)
+baseline/     LLMRank (native), i2Agent, MemRec, aMem4Rec, A-LLMRec, Random / Pop / LightGCN / SASRec
+tests/        unit tests on synthetic data (CPU): python -m unittest tests.test_core
 ```
 
 ## Baselines
 
-See `baseline/README.md`. All baselines use the same frozen protocol and write the same
-`cost_summary.json` format.
+See `baseline/README.md`. All baselines use the same frozen protocol and write the same `cost_summary.json`
+format.
 
-## Reproducing CoMemTree Results
+## Provided data
 
-### 1. Dataset and Precomputed Behaviors
-
-We provide the processed **Amazon CDs and Vinyl (CDs)** dataset, including precomputed behavioral descriptions used in our experiments.
-
-The dataset and precomputed behaviors are available at:
-
-[Download CDs Dataset and Precomputed Behaviors](https://drive.google.com/drive/folders/1ZgHEzxS2aGC47hfCELP6fljABwtk9Eyd?usp=sharing)
-
-Download the files and place them in the corresponding directories under `precomputed/CDs/`.
-
-### 2. Environment Setup
-
-From the project root directory, configure the Python module path:
+The processed **Amazon CDs and Vinyl (CDs)** dataset and the HOW v1 behaviour memories used in the paper:
+[Download CDs dataset and precomputed behaviours](https://drive.google.com/drive/folders/1ZgHEzxS2aGC47hfCELP6fljABwtk9Eyd?usp=sharing).
+Place the dataset files in `data/CDs/` and the behaviour files in `precomputed/CDs/`, then run from step 3
+(HOW v1):
 
 ```bash
 export PYTHONPATH="$(pwd)/src"
-```
-
-### 3. Collaborative Memory Construction
-
-Build the collaborative behavioral context tree using the precomputed training behaviors:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python -m bt4rec.cli.build_tree \
-    --input precomputed/CDs/train_shared.jsonl \
-    --output-dir trees/CDs_global_1000_20 \
-    --seed 42
-```
-
-### 4. LLM Re-ranking
-
-Run the LLM re-ranking evaluation using the constructed tree and precomputed evaluation behaviors:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python -m bt4rec.cli.run \
-    --dataset CDs \
-    --tree-dir trees/CDs_global_1000_20 \
+CUDA_VISIBLE_DEVICES=0 python -m bt4rec.cli.build_tree --input precomputed/CDs/train_shared.jsonl \
+    --output-dir trees/CDs_global_1000_20 --seed 42
+CUDA_VISIBLE_DEVICES=0 python -m bt4rec.cli.run --dataset CDs --tree-dir trees/CDs_global_1000_20 \
     --precomputed-behaviors precomputed/CDs/test_shared.jsonl \
-    --modes native,latest_what_only,latest_how_only,tree,tree_v2 \
-    --tree-max-query-order 2 \
-    --llm-batch-size 8 \
-    --output-root results/comemtree
+    --modes native,latest_what_only,latest_how_only,tree,tree_v2 --tree-max-query-order 2 \
+    --llm-batch-size 8 --output-root results/comemtree
 ```
 
-The evaluation results are saved under `results/comemtree/`.
-
-### 5. Configuration Notes
-
-- `--seed 42`: Random seed used for reproducibility.
-- `--tree-max-query-order`: Maximum behavioral context order used during tree retrieval. Set to `0` for latest-state-only retrieval or `2` for contexts up to order 2.
-- `--llm-batch-size 8`: Number of evaluation instances processed per LLM batch.
-- `--modes`: Specifies the ranking configurations to evaluate.
-- `--output-root`: Directory for saving evaluation results.
+`--tree-max-query-order` is the longest context used to query the Tree (0 = the full Tree).

@@ -30,8 +30,4 @@ def mode_prompt(mode: str, item: Dict[str, Any]) -> str:
         return controlled_prompt(h, c, latest, hows['tree'])
     if mode == 'tree_v2':
         return controlled_prompt(h, c, latest, hows['tree'], recent3=item['recent3_behaviors'])
-    if mode == 'random_how_only':
-        return controlled_prompt(h, c, None, hows['random_how'])
-    if mode in ('global_continuation', 'pmn', 'oracle'):
-        return controlled_prompt(h, c, latest, hows[mode])
     raise ValueError(f'Unknown mode {mode!r}')

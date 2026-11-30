@@ -1,1 +1,1 @@
-"""HOW-guidance sources: Tree, latest, random, Tree-root global continuation, PMN, oracle."""
+"""HOW sources for the ranking prompt (how_only) and item facts for HOW v2 (attrs)."""

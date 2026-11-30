@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from bt4rec.inference.constants import RANDOM_SOURCE_MODES
 
 
 def canonical_dataset(value: str) -> str:
@@ -138,27 +137,3 @@ def resolve_inputs(args: argparse.Namespace) -> argparse.Namespace:
     args.state_embeddings = states_embeddings
     args.tree_json = tree_json
     return args
-
-
-def resolve_source_files(args, modes):
-    need_random = bool(RANDOM_SOURCE_MODES & set(modes))
-    if args.train_behaviors is None and need_random:
-        args.train_behaviors = str(Path(args.precomputed_behaviors).parent/'train_shared.jsonl')
-    if args.pmn_summaries is None and 'pmn' in modes:
-        args.pmn_summaries = str(Path(args.precomputed_behaviors).parent/'pmn_preference_summaries_gemma_v4.jsonl')
-    if args.oracle_behaviors is None and 'oracle' in modes:
-        args.oracle_behaviors = str(Path(args.precomputed_behaviors).parent/'target_user_oracle_protocol_seed42.jsonl')
-    if args.source_user_ids_file is None:
-        for guess in (Path(args.data_root)/args.dataset/'protocol'/'train_users_1000.json',
-                      Path(args.data_root)/args.dataset/'train_users_1000.json'):
-            if guess.is_file():
-                args.source_user_ids_file = str(guess)
-                break
-    used = [('train-behaviors',args.train_behaviors,need_random,'random_how_only'),
-            ('pmn-summaries',args.pmn_summaries,'pmn' in modes,'pmn'),
-            ('oracle-behaviors',args.oracle_behaviors,'oracle' in modes,'oracle')]
-    for name,path,needed,mode in used:
-        if needed and (not path or not Path(path).is_file()):
-            raise FileNotFoundError(f'--{name} required for {mode}: {path}')
-    if need_random and Path(args.train_behaviors).resolve()==Path(args.precomputed_behaviors).resolve():
-        raise ValueError('Random HOW training stream MUST differ from target test behavior cache')

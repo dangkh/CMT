@@ -175,8 +175,7 @@ class ModePromptTest(unittest.TestCase):
                            "trajectory_signature": f"how-{tag}"}
         return {"history_items": c[:2], "candidate_items": c, "latest_behavior": latest,
                 "recent3_behaviors": [latest, latest],
-                "hows": {k: how(k) for k in ("latest_how", "tree", "random_how",
-                                             "global_continuation", "pmn", "oracle")}}
+                "hows": {k: how(k) for k in ("latest_how", "tree")}}
 
     def test_sections(self):
         from bt4rec.inference.constants import AB_MODES
@@ -185,8 +184,6 @@ class ModePromptTest(unittest.TestCase):
         expect = {  # mode -> (WHAT shown, HOW tag shown)
             "native": (False, None), "latest_what_only": (True, None),
             "latest_how_only": (False, "latest_how"), "tree": (True, "tree"), "tree_v2": (True, "tree"),
-            "random_how_only": (False, "random_how"), "global_continuation": (True, "global_continuation"),
-            "pmn": (True, "pmn"), "oracle": (True, "oracle"),
         }
         self.assertEqual(set(expect), set(AB_MODES))
         for mode, (what, how) in expect.items():
@@ -319,7 +316,7 @@ class HowV2Test(unittest.TestCase):
                 self.assertEqual(len(scores["users"][users[0]]["tree"]), 20)
 
                 run_v2.RANKER_FACTORY = lambda a: FakeRanker(parse_fn=parse)
-                modes = "how2,how2_latest,how2_global,how2_tree,how2_state_text"
+                modes = "how2,how2_latest,how2_global,how2_tree"
                 run_v2.main(["--dataset", "CDs", "--modes", modes, "--run-dir", "r", "--max-users", "10"])
                 rows = [json.loads(x) for x in Path("r/rankings.jsonl").read_text().splitlines()]
                 self.assertEqual(len(rows), 10)
@@ -328,7 +325,6 @@ class HowV2Test(unittest.TestCase):
                     self.assertEqual(len(r["shortlists"]["how2_tree"]), 10)
                 prompt = Path("r/prompt_example.txt").read_text()
                 self.assertIn("LISTED BEST FIRST", prompt)
-                self.assertIn("predicted_next_behavior", prompt)
                 self.assertTrue(json.loads(Path("r/summary.json").read_text())["metrics"]["how2_tree"])
             finally:
                 run_v2.RANKER_FACTORY = None
