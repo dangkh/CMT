@@ -9,3 +9,4 @@ eval_users: data/CDs/protocol/eval_users_1000.json
 train_users: data/CDs/protocol/train_users_1000.json
 candidate_file: data/CDs/protocol/user_candidates_testpool1000_seed42.json
 precomputed_dir: precomputed/CDs          # gemma backend; qwen writes to precomputed/CDs/qwen
+how_v2_dir: precomputed/CDs_how_v2      # HOW v2 memories (precompute --behavior-domain how_v2)

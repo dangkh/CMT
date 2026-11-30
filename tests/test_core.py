@@ -219,3 +219,117 @@ class CostTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HowV2Test(unittest.TestCase):
+    """HOW v2 extraction parsing, CoMemTree v2 scoring and the run_v2 prompts / ranking loop (no LLM)."""
+
+    def test_record_fields_merge_code_facts(self):
+        from bt4rec.behavior import how_v2 as H
+        from bt4rec.behavior.windows import Window
+        items = {"a": {"title": "Halo 3 - Xbox 360", "categories": [["Video Games", "Xbox 360"]]},
+                 "b": {"title": "Halo 4 - Xbox 360", "categories": [["Video Games", "Xbox 360"]]},
+                 "c": {"title": "Mario Kart 8 - Wii U", "categories": [["Video Games", "Wii U"]]}}
+        info = lambda i: {"item_id": i, "item_name": items[i]["title"], "item_category": "Video Games",  # noqa: E731
+                          "action_type": "purchase"}
+        H.configure(items, "Video_Games", {"u": [(0, info("a"))]})
+        w = Window("u", [info("b"), info("c")], [1, 2])
+        prompt, facts, n_prior = H.build_prompt(w)
+        self.assertEqual(n_prior, 1)
+        self.assertIn("Earlier history (reference only", prompt)
+        self.assertIn("series", facts[2]["continues"])            # Halo 4 continues the Halo series of #1
+        resp = json.dumps({"recommendation_behavior": "Xbox shooters", "semantic_focus": ["halo"],
+                           "steps": [{"item": 3, "opens": [{"aspect": "platform", "relation": "adjacent"}]}],
+                           "confidence": 0.8})
+        f = H.record_fields(w, resp, facts, n_prior)
+        self.assertTrue(f["parse_ok"])
+        self.assertEqual([s["item_id"] for s in f["how_steps"]], ["b", "c"])
+        self.assertEqual(f["how_steps"][0]["continues"][0]["ref_ids"], ["a"])
+        self.assertIn(("platform", "adjacent"), [(e["aspect"], e["relation"]) for e in f["how_steps"][1]["opens"]])
+        shown = H.render_personal(H.steps_of(f), ["a", "b", "c"], ["Halo 3", "Halo 4", "Mario Kart 8"])
+        self.assertTrue(any('#1 "Halo 3"' in line for line in shown["latest_choices"]))
+        self.assertEqual(H.steps_of({"thread_steps": [1]}), [1])  # caches built before the rename
+
+    def test_state_tree_backoff(self):
+        from bt4rec.tree.comemtree_v2 import StateTree
+        t = StateTree(3, 2)
+        for _ in range(10):
+            t.add([0], 1)
+        t.add([2], 0)
+        p, d = t.dist([0], 1, beta=2, min_support=5)
+        self.assertEqual(d, 1)
+        self.assertEqual(int(np.argmax(p)), 1)
+        p, d = t.dist([2], 1, beta=2, min_support=5)   # too little support -> root
+        self.assertEqual(d, 0)
+
+    def test_end_to_end_scores_and_ranking(self):
+        import os
+        import tempfile
+
+        from bt4rec.behavior import how_v2 as H
+        from bt4rec.behavior.windows import make_train_windows
+        from bt4rec.cli import run_v2, score_tree_v2
+        from bt4rec.ranking.parse import sanitize_ranking
+        from tests.fixtures.synthetic import FakeRanker, write_dataset
+
+        def parse(_, raw, ids):
+            ranking, complete, n, ok, reason, order = sanitize_ranking(raw, ids)
+            return ranking, {"parse_ok": ok, "parse_complete": complete, "parsed_candidate_order_1based": order}
+
+        old = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                ds = write_dataset(Path(tmp), n_users=40)
+                items = json.loads((ds / "items.json").read_text())
+                seqs = json.loads((ds / "user_sequences.json").read_text())
+                negs = json.loads((ds / "user_negatives.json").read_text())
+                users = sorted(seqs)
+                (ds / "protocol").mkdir()
+                (ds / "protocol" / "eval_users_1000.json").write_text(json.dumps(users))
+                cands = {u: {"candidates": sorted(negs[u]["test_neg"][:19] + seqs[u]["test"]),
+                             "target": seqs[u]["test"]} for u in users}
+                (ds / "protocol" / "user_candidates_testpool1000_seed42.json").write_text(json.dumps(cands))
+                H.configure(items, "CDs", {})
+                pre = Path("precomputed/CDs_how_v2")
+                pre.mkdir(parents=True)
+                train_rows, test_rows = [], []
+                for u in users:
+                    tr = seqs[u]["train"]
+                    beh = []
+                    for j, w in enumerate(make_train_windows(u, tr, items, 20, 3)):
+                        steps = []
+                        for it, p in zip(w.items, w.positions):
+                            st = H.item_steps(tr[max(0, p - 20):p], it["item_id"], "music")
+                            steps.append({"item_id": it["item_id"],
+                                          "continues": [{"aspect": a, "ref_ids": [], "gap": st["n"] - max(r)}
+                                                        for a, r in st["continues"].items()],
+                                          "opens": [{"aspect": a, "relation": "new"} for a, _ in st["opens"]]})
+                        rec = {"recommendation_behavior": "jazz", "semantic_focus": ["jazz"], "window_index": j,
+                               "how_steps": steps}
+                        train_rows.append({**rec, "user_id": u, "interaction_sequence": w.items})
+                        beh.append(rec)
+                    test_rows.append({"user_id": u, "precompute_ok": True, "generated_behaviors": beh})
+                (pre / "train_shared.jsonl").write_text("\n".join(json.dumps(r) for r in train_rows))
+                (pre / "test_shared.jsonl").write_text("\n".join(json.dumps(r) for r in test_rows))
+
+                score_tree_v2.main(["--dataset", "CDs", "--ks", "2,3", "--max-order", "2"])
+                scores = json.loads(Path("results/how_v2_scores_CDs.json").read_text())
+                self.assertEqual(set(scores["users"]), set(users))
+                self.assertEqual(len(scores["users"][users[0]]["tree"]), 20)
+
+                run_v2.RANKER_FACTORY = lambda a: FakeRanker(parse_fn=parse)
+                modes = "how2,how2_latest,how2_global,how2_tree,how2_state_text"
+                run_v2.main(["--dataset", "CDs", "--modes", modes, "--run-dir", "r", "--max-users", "10"])
+                rows = [json.loads(x) for x in Path("r/rankings.jsonl").read_text().splitlines()]
+                self.assertEqual(len(rows), 10)
+                for r in rows:
+                    self.assertEqual(len(r["rankings"]["how2_tree"]["ranked_item_ids"]), 20)
+                    self.assertEqual(len(r["shortlists"]["how2_tree"]), 10)
+                prompt = Path("r/prompt_example.txt").read_text()
+                self.assertIn("LISTED BEST FIRST", prompt)
+                self.assertIn("predicted_next_behavior", prompt)
+                self.assertTrue(json.loads(Path("r/summary.json").read_text())["metrics"]["how2_tree"])
+            finally:
+                run_v2.RANKER_FACTORY = None
+                os.chdir(old)

@@ -7,11 +7,28 @@ from typing import Any, Dict, List
 
 from tqdm.auto import tqdm
 
+from bt4rec.behavior import how_v2 as _how_v2
 from bt4rec.behavior.parsing import enforce_structural_consistency, parse_json_response
 from bt4rec.behavior.records import SCHEMA_TRAIN
 from bt4rec.behavior.windows import Window, cache_key, make_prompt_summary
 
 PROMPT_VERSION = "dual_view_discriminative_behavior_v2_taxonomy"
+BASE_PROMPT_VERSION = PROMPT_VERSION
+
+# --behavior-domain: generic = HOW v1 (dual view, mechanism / scope / direction of the 3-item window);
+# how_v2 = HOW v2 (bt4rec.behavior.how_v2: the window's continuation of the user's earlier choices).
+DOMAIN = "generic"
+DOMAIN_VERSIONS = {"generic": "", "how_v2": "_how_v2"}
+# Same prompt under the name it had while the experiments ran; such caches are read as HOW v2.
+LEGACY_VERSIONS = {"how_v2": ("_threads_v1",)}
+
+
+def set_domain(domain: str) -> None:
+    global DOMAIN, PROMPT_VERSION
+    if domain not in DOMAIN_VERSIONS:
+        raise ValueError(f"Unknown behavior domain {domain!r}; choose from {sorted(DOMAIN_VERSIONS)}")
+    DOMAIN = domain
+    PROMPT_VERSION = BASE_PROMPT_VERSION + DOMAIN_VERSIONS[domain]
 
 
 def build_behavior_extraction_prompt(
@@ -288,13 +305,16 @@ def read_cache(path: str | None, expected_config: dict | None = None,
             except json.JSONDecodeError:
                 counts["bad_json"] += 1
                 continue
-            if rec.get("schema_version") != SCHEMA_TRAIN or rec.get("behavior_prompt_version") != PROMPT_VERSION:
+            accepted = {PROMPT_VERSION} | {BASE_PROMPT_VERSION + x for x in LEGACY_VERSIONS.get(DOMAIN, ())}
+            if rec.get("schema_version") != SCHEMA_TRAIN or rec.get("behavior_prompt_version") not in accepted:
                 counts["incompatible_schema_or_prompt"] += 1
                 continue
             if not rec.get("recommendation_behavior") or not rec.get("trajectory_signature"):
                 counts["missing_behavior"] += 1
                 continue
             config = rec.get("generation_config")
+            if config is not None and config.get("prompt_version") in accepted:
+                config = {**config, "prompt_version": PROMPT_VERSION}
             if config is not None and expected_config is not None and config != expected_config:
                 counts["generation_config_mismatch"] += 1
                 if not allow_config_mismatch:
@@ -322,8 +342,13 @@ def infer_missing(tasks: dict[str, Window], cache: dict[str, dict], args, cache_
               dynamic_ncols=True, mininterval=0.5, leave=True) as pbar:
         for offset in range(0, len(keys), args.llm_batch_size):
             batch_keys = keys[offset:offset + args.llm_batch_size]
-            prompts = [build_behavior_extraction_prompt(make_prompt_summary(tasks[k]))
-                       for k in batch_keys]
+            if DOMAIN == "how_v2":
+                # window HOW v2, with the preceding train history as reference
+                hparts = {k: _how_v2.build_prompt(tasks[k]) for k in batch_keys}
+                prompts = [hparts[k][0] for k in batch_keys]
+            else:
+                prompts = [build_behavior_extraction_prompt(make_prompt_summary(tasks[k]))
+                           for k in batch_keys]
             responses, _ = extractor.generate_batch(
                 prompts=prompts, max_new_tokens=args.max_new_tokens,
                 temperature=1.0, top_p=0.95, top_k=64, do_sample=False,
@@ -335,6 +360,17 @@ def infer_missing(tasks: dict[str, Window], cache: dict[str, dict], args, cache_
             calls += 1
             for key, response in zip(batch_keys, responses):
                 w = tasks[key]
+                if DOMAIN == "how_v2":
+                    f = _how_v2.record_fields(w, response, hparts[key][1], hparts[key][2])
+                    failures += not f["parse_ok"]
+                    _, _, _, adj, ev = enforce_structural_consistency(f["mechanism"], f["scope"], f["direction"], w.items)
+                    cache[key] = {"schema_version": SCHEMA_TRAIN, "behavior_prompt_version": PROMPT_VERSION,
+                                  "user_id": w.user_id, "interaction_sequence": w.items,
+                                  "generation_config": generation_config(args), **f,
+                                  "consistency_adjustments": adj, "structural_evidence": ev,
+                                  "pattern_description": f["recommendation_behavior"],
+                                  "keywords": f["semantic_focus"], "raw_response": response}
+                    continue
                 try:
                     p = parse_json_response(response)
                     rb = str(p.get("recommendation_behavior") or "").strip()

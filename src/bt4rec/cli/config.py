@@ -12,7 +12,7 @@ from bt4rec.config import load_dataset_config, load_tree_config
 DATASET_VARS = {
     "DS": "dataset", "HIST": "history_size", "WINDOW": "window_size", "TREE_DEFAULT": "tree_dir",
     "PROTOCOL_DIR": "protocol_dir", "EVAL_FILE": "eval_users", "TRAIN_IDS_DEFAULT": "train_users",
-    "CAND_FILE": "candidate_file", "PRECOMP_DIR": "precomputed_dir",
+    "CAND_FILE": "candidate_file", "PRECOMP_DIR": "precomputed_dir", "HOW2_DIR_DEFAULT": "how_v2_dir",
 }
 
 

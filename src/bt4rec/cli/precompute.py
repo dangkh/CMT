@@ -9,9 +9,14 @@ Outputs (same schema as before):
     precomputed/<dataset>[/qwen]/train_shared.jsonl   window-level memory for the Tree
     precomputed/<dataset>[/qwen]/test_shared.jsonl    user-level memory for inference
 
+HOW v2 (--behavior-domain how_v2, see bt4rec/behavior/how_v2.py) keeps the same windows and adds
+``how_steps`` to every memory; write it to its own folder, e.g. precomputed/<dataset>_how_v2.
+--shard i/n splits the pending windows over n parallel jobs; a last run without --shard merges them.
+
 Example:
     python -m bt4rec.cli.precompute --backend qwen --dataset CDs \
         --user-ids-file data/CDs/protocol/eval_users_1000.json --history-size 20 --plan-only
+    python -m bt4rec.cli.precompute --dataset CDs --behavior-domain how_v2 --output-dir precomputed/CDs_how_v2
 """
 import argparse
 import json
@@ -61,14 +66,25 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--test-output", help="Optional output override (default: <output-dir>/test_shared.jsonl)")
     p.add_argument("--history-size", type=int, default=20, help="0 = unlimited; cap raw items BEFORE metadata filtering")
     p.add_argument("--window-size", type=int, default=3)
+    p.add_argument("--behavior-domain", choices=["generic", "how_v2"], default="generic",
+                   help="gemma only. generic = HOW v1 (mechanism / scope / direction of the 3-item window); "
+                        "how_v2 = HOW v2 (bt4rec.behavior.how_v2: which earlier choices each window item "
+                        "continues and what it opens; the earlier history is shown as reference). "
+                        "Use a separate --output-dir per domain.")
+    p.add_argument("--shard", default="",
+                   help="i/n: infer only the pending windows with md5(window key) %% n == i into "
+                        "<cache>.shard<i>of<n>.jsonl and stop (run n shards in parallel). A final run WITHOUT "
+                        "--shard reads every shard cache in the output dir and writes train/test.")
     p.add_argument("--recent-behaviors", type=int, default=5)
     p.add_argument("--plan-only", action="store_true", help="Audit input and cache reuse; no LLM/GPU needed")
     p.add_argument("--max-attempts", type=int, default=be.DEFAULTS["max_attempts"],
                    help="Qwen only: retry malformed/invalid extractions")
     p.add_argument("--overwrite", action="store_true", help="Atomically replace existing finished train/test outputs")
     p.add_argument("--model-name", default=be.DEFAULTS["model_name"])
-    p.add_argument("--max-seq-length", type=int, default=be.DEFAULTS["max_seq_length"])
-    p.add_argument("--max-new-tokens", type=int, default=be.DEFAULTS["max_new_tokens"])
+    p.add_argument("--max-seq-length", type=int, default=None,
+                   help="default: backend default (gemma 2048); 3072 for --behavior-domain how_v2")
+    p.add_argument("--max-new-tokens", type=int, default=None,
+                   help="default: backend default (gemma 256); 1024 for --behavior-domain how_v2")
     p.add_argument("--llm-batch-size", type=int, default=be.DEFAULTS["llm_batch_size"])
     p.add_argument("--load-in-4bit", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16"], default="auto")
@@ -143,7 +159,25 @@ def verify_train_cache_metadata(path: str | None, args) -> None:
 def main(argv=None) -> None:
     args = parse_args(argv)
     be = BACKENDS[args.backend]
+    if args.behavior_domain != "generic":
+        if not hasattr(be, "set_domain"):
+            raise ValueError("--behavior-domain is only implemented for the gemma backend")
+        be.set_domain(args.behavior_domain)
+    how2 = args.behavior_domain == "how_v2"
+    if args.max_seq_length is None:
+        args.max_seq_length = 3072 if how2 else be.DEFAULTS["max_seq_length"]
+    if args.max_new_tokens is None:
+        args.max_new_tokens = 1024 if how2 else be.DEFAULTS["max_new_tokens"]
+    print(f"[PROMPT] behaviour extraction prompt version = {be.PROMPT_VERSION}", flush=True)
     resolve_paths(args, be)
+    shard = None
+    if args.shard:
+        i, n = (int(x) for x in args.shard.split("/"))
+        if not 0 <= i < n:
+            raise ValueError("--shard must be i/n with 0 <= i < n")
+        shard = (i, n)
+        cp = Path(args.cache_output)
+        args.cache_output = str(cp.with_name(f"{cp.stem}.shard{i}of{n}.jsonl"))
     if args.window_size <= 0 or args.history_size < 0 or args.llm_batch_size <= 0 or args.max_attempts < 1:
         raise ValueError("window-size and batch-size must be positive, history-size non-negative")
     if args.number_of_users < 0:
@@ -176,6 +210,12 @@ def main(argv=None) -> None:
         expected_config, args.allow_cache_config_mismatch)
     cache = dict(old_cache)
     cache.update(checkpoint_cache)
+    if shard is None:  # final run: also read every shard cache written next to the main cache
+        cp = Path(args.cache_output)
+        for sp in sorted(cp.parent.glob(f"{cp.stem}.shard*of*.jsonl")):
+            sc, scount = be.read_cache(str(sp), expected_config, args.allow_cache_config_mismatch)
+            cache.update(sc)
+            print(f"[SHARD] merged {len(sc)} windows from {sp} ({dict(scount)})", flush=True)
 
     # The SAME observed train windows power both output schemas.
     # NEVER read the held-out `test` items when constructing behavior.
@@ -209,6 +249,19 @@ def main(argv=None) -> None:
         train_by_user[uid] = train_windows
         test_by_user[uid] = train_windows  # identical history/windows, no validation
 
+    if how2:
+        # Each window's prompt shows the user's earlier (capped, titled) train items as reference.
+        from bt4rec.behavior import how_v2
+        from bt4rec.behavior.windows import valid_history
+        ctx = {}
+        for uid in users:
+            tr = as_ids(sequences[uid].get("train"))
+            first = max(0, len(tr) - args.history_size) if args.history_size > 0 else 0
+            ctx[uid] = valid_history(items, tr, first, len(tr))
+        how_v2.configure(items, args.dataset, ctx)
+        print(f"[HOW v2] kind={how_v2.kind_of(args.dataset)} aspects={list(how_v2.ASPECTS[how_v2.kind_of(args.dataset)])}",
+              flush=True)
+
     if ignored_validation_items:
         print(f"[WARN] Ignoring {ignored_validation_items} validation interactions present in input; this protocol uses train only.", flush=True)
     if missing_test_field:
@@ -224,6 +277,10 @@ def main(argv=None) -> None:
     if in_train != in_test or len(needed_windows) != len(in_train):
         raise AssertionError("Train/test behavior windows differ in no-validation mode")
     missing = {key: win for key, win in needed_windows.items() if key not in cache}
+    if shard is not None:
+        import hashlib
+        missing = {k: w for k, w in missing.items()
+                   if int(hashlib.md5(k.encode("utf-8")).hexdigest(), 16) % shard[1] == shard[0]}
 
     info = {
         "dataset": args.dataset, "sequences": args.sequences, "items": args.items,
@@ -256,6 +313,12 @@ def main(argv=None) -> None:
     }
     print(json.dumps(info, indent=2, ensure_ascii=False), flush=True)
     if args.plan_only:
+        return
+    if shard is not None:
+        stats = be.infer_missing(missing, cache, args, checkpoint_path)
+        print(f"[SHARD {shard[0]}/{shard[1]}] done -> {checkpoint_path}; run again without --shard to write "
+              f"train/test", flush=True)
+        print(json.dumps(stats, indent=2), flush=True)
         return
     for output in [args.train_output, args.test_output]:
         if Path(output).exists() and not args.overwrite:

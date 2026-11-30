@@ -243,3 +243,74 @@ def controlled_prompt(history_items, candidate_items, latest, how, recent3=None)
     assert 'PREDICTED NEXT TRANSITION' not in prompt
     assert 'higher collaborative probability' not in prompt
     return prompt
+
+
+# ---- History-anchored controlled template (HOW v2 modes, bt4rec.cli.run_v2) ----
+# Same sections as controlled_prompt; only the evidence priority changes: the item history is
+# the primary evidence (matched directly at title level), the WHAT summary is a possibly lossy
+# aid, and HOW guidance is unchanged. Motivation: on Video_Games the WHAT summary drops
+# franchise / platform, and the controlled rule "history = tie-breaking evidence" hurt.
+_HIST_REPLACEMENTS = (
+    ("This is the user's observed item history.\n",
+     "This is the user's observed item history (older to newer). It is the PRIMARY evidence.\n"),
+    ("- The LATEST OBSERVED BEHAVIOR is the semantic anchor: it describes WHAT content\n"
+     "  the target user currently prefers.\n",
+     "- RECENT HISTORY is the primary evidence. Match candidates directly against the history\n"
+     "  titles: the same series/franchise, creator/artist, platform/format and item type\n"
+     "  (e.g. a game vs. an accessory) are strong signals.\n"
+     "- The LATEST OBSERVED BEHAVIOR is a short, possibly lossy summary of the latest items;\n"
+     "  use it together with the history, never instead of it.\n"),
+    # controlled_prompt deletes the "multiple predicted transitions" rule but keeps its "- ",
+    # so the base line reads "- - Use recent history ..."; drop the whole line here.
+    ("- - Use recent history as supporting context and tie-breaking evidence.\n", ""),
+    ("1. Infer the target user's current semantic preference from the available personal evidence.\n",
+     "1. Infer the target user's current preference from the history first, refined by the\n"
+     "   latest behavior summary.\n"),
+    ("3. Rank candidates that best instantiate the resulting expected NEXT preference.\n",
+     "3. Rank candidates that best match the resulting expected NEXT preference, preferring\n"
+     "   direct title-level matches with the history.\n"),
+)
+
+
+def controlled_hist_prompt(history_items, candidate_items, latest, how):
+    """controlled_prompt with the item history as the primary evidence (see _HIST_REPLACEMENTS)."""
+    prompt = controlled_prompt(history_items, candidate_items, latest, how)
+    for old, new in _HIST_REPLACEMENTS:
+        if prompt.count(old) != 1:
+            raise RuntimeError(f'controlled template changed; cannot build the history-anchored prompt: {old[:50]!r}')
+        prompt = prompt.replace(old, new, 1)
+    return prompt
+
+
+# ---- Collaborative shortlist (CoMemTree with HOW v2) ----
+SHORTLIST_NOTE = ('The candidates below are a shortlist chosen by collaborative memory and are LISTED BEST FIRST: C01 '
+                  'is the candidate whose relation to the history best matches what users in the same situation chose '
+                  'next, then C02, and so on. This order is a strong prior that is usually right: keep it unless your '
+                  'own judgment of content fit with the history clearly prefers another candidate.')
+_ORDERED_RULES = (('- Candidate input order is RANDOM and has no ranking meaning.',
+                   '- Candidates are listed best first by collaborative memory (see the note above).'),
+                  ('- CANDIDATE LABELS (C01, C02, ...) are arbitrary handles and carry no preference signal.',
+                   '- CANDIDATE LABELS follow the collaborative-memory order (C01 = its best).'))
+
+
+def ordered_shortlist_prompt(history_items, shortlist_items, latest, how, template='hist'):
+    """Shortlist listed in the scorer's order (best first); the same text for every score source."""
+    build = controlled_hist_prompt if template == 'hist' else controlled_prompt
+    p = build(history_items, shortlist_items, latest, {**how, 'shortlist_note': SHORTLIST_NOTE})
+    for old, new in _ORDERED_RULES:
+        if p.count(old) != 1:
+            raise RuntimeError(f'ordered shortlist: prompt rule not found once: {old!r}')
+        p = p.replace(old, new, 1)
+    return p
+
+
+STATE_TEXT_NOTE = ('predicted_next_behavior describes, without naming any item, how users in the same situation '
+                   'behave over their NEXT few items (most likely first, with probability). Use it, together with the '
+                   'history, to judge which candidates fit that behavior.')
+
+
+def state_text_prompt(history_items, candidate_items, latest, how, predicted, template='hist'):
+    """Ablation: the predicted next states as text, all candidates in the frozen order."""
+    build = controlled_hist_prompt if template == 'hist' else controlled_prompt
+    return build(history_items, candidate_items, latest,
+                 {**how, 'predicted_next_behavior': predicted, 'behavior_note': STATE_TEXT_NOTE})
