@@ -133,11 +133,12 @@ def how_tree_guidance(tree_dir: str, behaviors_by_user: dict, device: str, max_o
             pred = tree.query(suffix, top_next=1, max_query_order=max_order).get('predicted_next_states', [])
             if not pred:
                 raise ValueError(f'{uid}: the Tree query yielded no next state')
-            if not suffix:
-                raise ValueError(f'{uid}: the latest window has no accepted Tree state')
+            # latest_state ablation: the nearest state of the latest window, accepted by the mapping filter or not
+            # (a rejected latest window leaves an empty suffix: the Tree query then backs off to the root)
+            latest = mapped.get(uid) or []
             out[uid] = {'how': how_only(pred[0]), 'state_id': pred[0].get('state_id'),
                         'probability': pred[0].get('probability'), 'context': suffix,
-                        'latest_state': how_only(vocab.state_evidence(suffix[-1]))}
+                        'latest_state': how_only(vocab.state_evidence(latest[-1]['state_id'])) if latest else None}
         return out
     finally:
         vocab.release_encoder()

@@ -396,6 +396,26 @@ class BooksHowTest(unittest.TestCase):
                 s3 = json.loads(Path("rl/summary.json").read_text())
                 self.assertIsNone(s3["tree_minus_native"])
                 self.assertEqual(set(s3["paired_bootstrap_tree_vs"]), {"latest_how", "latest_state"})
+                # a latest window rejected by the mapping filter: the Tree backs off to the root (no error),
+                # latest_state is still the nearest state of that window
+                orig_map = V.ClusterStateVocabulary.map_users
+                def rejected(self, by_user):
+                    out = orig_map(self, by_user)
+                    for ms in out.values():
+                        ms[-1]["assignment_accepted"] = False
+                    return out
+                V.ClusterStateVocabulary.map_users = rejected
+                try:
+                    run.main(["--dataset", "Books", "--modes", "tree,latest_state", "--run-dir", "rr",
+                              "--max-users", "4", "--embedding-device", "cpu"])
+                finally:
+                    V.ClusterStateVocabulary.map_users = orig_map
+                rows = [json.loads(x) for x in Path("rr/rankings.jsonl").read_text().splitlines()]
+                self.assertEqual(len(rows), 4)
+                for r in rows:
+                    self.assertEqual(r["tree_state"]["context"], [])
+                    self.assertIn("history:", r["how"]["trajectory_signature"])
+                    self.assertIn("history:", r["latest_state"]["trajectory_signature"])
                 with self.assertRaises(ValueError):  # the ablations need the V1 Tree
                     run.main(["--dataset", "Books", "--modes", "latest_how", "--tree-kind", "score",
                               "--run-dir", "rx", "--max-users", "2"])
