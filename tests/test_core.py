@@ -379,6 +379,26 @@ class BooksHowTest(unittest.TestCase):
                 s2 = json.loads(Path("rc/summary.json").read_text())
                 self.assertTrue(s2["rank_prompt_version"].endswith("_howtree"))
                 self.assertNotIn("CONTENT MATCH", Path("rc/prompt_example.txt").read_text())
+                # ablations: the HOW of the latest window / of its Tree state, in the tree-mode template
+                run.main(["--dataset", "Books", "--modes", "tree,latest_how,latest_state", "--run-dir", "rl",
+                          "--max-users", "6", "--embedding-device", "cpu"])
+                rows = [json.loads(x) for x in Path("rl/rankings.jsonl").read_text().splitlines()]
+                self.assertEqual(len(rows), 6)
+                for r in rows:
+                    self.assertEqual(set(r["rankings"]), {"tree", "latest_how", "latest_state"})
+                    for k in ("latest_how", "latest_state"):
+                        self.assertIn("history:", r[k]["trajectory_signature"])
+                    self.assertEqual(r["latest_how"]["trajectory_signature"],
+                                     test_rows[[t["user_id"] for t in test_rows].index(r["user_id"])]
+                                     ["generated_behaviors"][-1]["trajectory_signature"])
+                prompt = Path("rl/prompt_example.txt").read_text()
+                self.assertEqual(prompt.count("3) ADDITIONAL BEHAVIOR GUIDANCE"), 3)
+                s3 = json.loads(Path("rl/summary.json").read_text())
+                self.assertIsNone(s3["tree_minus_native"])
+                self.assertEqual(set(s3["paired_bootstrap_tree_vs"]), {"latest_how", "latest_state"})
+                with self.assertRaises(ValueError):  # the ablations need the V1 Tree
+                    run.main(["--dataset", "Books", "--modes", "latest_how", "--tree-kind", "score",
+                              "--run-dir", "rx", "--max-users", "2"])
             finally:
                 run.RANKER_FACTORY = None
                 V.QwenEncoder, E.encode_qwen, sys.argv = old_enc, old_q, old_argv

@@ -13,6 +13,9 @@ Modes (--modes)
                 (bt4rec.cli.build_tree) predicts the next state, and its HOW is shown next to the latest WHAT
                 in the paper's template; all candidates in the frozen order
           `content_rule: true` (Books) adds the content-match rule to the template of every mode
+  latest_how    tree=how ablation: the HOW of the user's latest window itself (no Tree, no transition)
+  latest_state  tree=how ablation: the HOW of the Tree state of the latest window (the state, no transition)
+                both use the tree-mode template with that HOW in place of the predicted one
 
 Inputs
 ------
@@ -42,18 +45,21 @@ from bt4rec.data.behavior_cache import latest_behavior_view, load_precomputed_be
 from bt4rec.data.candidates import get_candidates_for_user, load_candidate_file
 from bt4rec.data.items import as_str_list, get_item_info, normalize_items
 from bt4rec.eval.metrics import aggregate_mode, metric_gain, paired_bootstrap, target_rank
+from bt4rec.guidance.sources import how_only
 from bt4rec.ranking.prompts import build_rank_prompt, controlled_prompt, ordered_shortlist_prompt
 
 SCHEMA_VERSION = 'bt4rec_comemtree_v1'
 RANK_PROMPT_VERSION = 'comemtree_list_v1'
-MODES = ('native', 'tree')
+MODES = ('native', 'tree', 'latest_how', 'latest_state')
+LATEST_MODES = ('latest_how', 'latest_state')  # tree=how ablations: a HOW without the Tree transition
 RANKER_FACTORY = None  # tests: callable(args) -> object with rank_jobs() / stats()
 
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--dataset', required=True, help='CDs | Video_Games | Books | ML (configs/datasets/*.yaml)')
-    p.add_argument('--modes', default='native,tree', help='comma list of: native, tree')
+    p.add_argument('--modes', default='native,tree',
+                   help='comma list of: native, tree, latest_how, latest_state (the last two: tree=how only)')
     p.add_argument('--data-root', default='data')
     p.add_argument('--precomputed-behaviors', default=None,
                    help='default: <how_dir of the dataset config>/test_shared.jsonl')
@@ -96,6 +102,8 @@ def mode_prompt(mode: str, rec: dict, template: str, kind: str = 'score', conten
                                  content_rule=content_rule)
     if mode == 'tree' and kind == 'how':  # V1 Tree: predicted HOW next to the latest WHAT, frozen candidate order
         return controlled_prompt(h, c, rec['latest_behavior'], rec['how'], content_rule=content_rule)
+    if mode in LATEST_MODES and kind == 'how':  # same template, the HOW without the Tree transition
+        return controlled_prompt(h, c, rec['latest_behavior'], rec[mode], content_rule=content_rule)
     if mode == 'tree':
         return ordered_shortlist_prompt(h, [c[i] for i in rec['shown']], rec['latest_behavior'], rec['how'], template)
     raise ValueError(f'Unknown mode {mode!r}')
@@ -104,7 +112,6 @@ def mode_prompt(mode: str, rec: dict, template: str, kind: str = 'score', conten
 def how_tree_guidance(tree_dir: str, behaviors_by_user: dict, device: str, max_order: int = 0) -> dict:
     """tree=how: map every user's windows to the V1 Tree states (same text / rule as the Tree build), query the
     deepest supported context and return user -> {how, state_id, probability, context}."""
-    from bt4rec.guidance.sources import how_only
     from bt4rec.tree.query import ReverseBehaviorTree, latest_accepted_state_suffix
     from bt4rec.tree.vocab import ClusterStateVocabulary
     d = Path(tree_dir)
@@ -126,8 +133,11 @@ def how_tree_guidance(tree_dir: str, behaviors_by_user: dict, device: str, max_o
             pred = tree.query(suffix, top_next=1, max_query_order=max_order).get('predicted_next_states', [])
             if not pred:
                 raise ValueError(f'{uid}: the Tree query yielded no next state')
+            if not suffix:
+                raise ValueError(f'{uid}: the latest window has no accepted Tree state')
             out[uid] = {'how': how_only(pred[0]), 'state_id': pred[0].get('state_id'),
-                        'probability': pred[0].get('probability'), 'context': suffix}
+                        'probability': pred[0].get('probability'), 'context': suffix,
+                        'latest_state': how_only(vocab.state_evidence(suffix[-1]))}
         return out
     finally:
         vocab.release_encoder()
@@ -140,6 +150,8 @@ def main(argv=None) -> None:
     modes = [m.strip() for m in a.modes.split(',') if m.strip()]
     if not modes or set(modes) - set(MODES) or len(set(modes)) != len(modes):
         raise ValueError(f'--modes must be distinct values of {MODES}; got {modes}')
+    if set(modes) & set(LATEST_MODES) and (a.tree_kind or tree_kind(cfg)) != 'how':
+        raise ValueError(f'--modes {LATEST_MODES} need the V1 Tree (tree=how; --tree-kind how)')
     set_seed(a.seed)
     hs = a.history_size or int(cfg.get('history_size', 20))
     pre = how_dir(cfg)
@@ -154,7 +166,7 @@ def main(argv=None) -> None:
     users = load_user_ids_file(a.user_ids_file or cfg['eval_users'])[a.start_user:]
     if a.max_users > 0:
         users = users[:a.max_users]
-    use_tree = 'tree' in modes
+    use_tree = any(m != 'native' for m in modes)  # every mode but native needs the behaviour memories
     test_cache, scores = {}, {}
     if use_tree:
         test_cache = load_precomputed_behaviors(behaviors_path)
@@ -217,6 +229,8 @@ def main(argv=None) -> None:
             rec['latest_behavior'] = latest_behavior_view(test_cache[uid]['generated_behaviors'])
             rec['how'] = guidance[uid]['how']
             rec['tree_state'] = {k: guidance[uid][k] for k in ('state_id', 'probability', 'context')}
+            rec['latest_how'] = how_only(test_cache[uid]['generated_behaviors'][-1])
+            rec['latest_state'] = guidance[uid]['latest_state']
         elif use_tree:
             behaviors = test_cache[uid]['generated_behaviors']
             cs = scores[uid]
@@ -277,6 +291,7 @@ def main(argv=None) -> None:
                             'candidate_item_ids': rec['candidate_ids'], 'history_items': rec['history_items'],
                             'latest_observed_behavior': rec.get('latest_behavior'), 'how': rec.get('how'),
                             'tree_state': rec.get('tree_state'), 'tree_shortlist': rec.get('shown'),
+                            'latest_how': rec.get('latest_how'), 'latest_state': rec.get('latest_state'),
                             'rankings': ranks})
 
     rows = [r for r in read_jsonl(path) if r.get('schema_version') == SCHEMA_VERSION]
@@ -284,7 +299,7 @@ def main(argv=None) -> None:
     if any(v != 1 for v in counts.values()) or set(counts) != set(users):
         raise ValueError(f'Unexpected completed cohort: users={len(counts)}, expected={len(users)}')
     metric_all = {m: aggregate_mode(rows, m, False) for m in modes}
-    both = set(modes) == set(MODES)
+    both = {'native', 'tree'} <= set(modes)
     summary = {'schema_version': SCHEMA_VERSION, 'rank_prompt_version': prompt_version, 'dataset': ds,
                'modes': modes, 'num_users': len(users), 'tree': kind, 'content_rule': content_rule,
                'template': a.template if kind == 'score' else 'paper',
@@ -295,6 +310,9 @@ def main(argv=None) -> None:
                'paired_bootstrap_tree_vs_native': (paired_bootstrap(rows, 'tree', 'native',
                                                                     metrics=('NDCG@1', 'NDCG@5', 'Hit@5'),
                                                                     seed=a.seed) if both else None),
+               'paired_bootstrap_tree_vs': ({m: paired_bootstrap(rows, 'tree', m, metrics=('NDCG@1', 'NDCG@5', 'Hit@5'),
+                                                                 seed=a.seed) for m in modes if m != 'tree'}
+                                            if 'tree' in modes else None),
                'parse_complete_rate': {m: sum(bool(r['rankings'][m].get('parse_complete')) for r in rows) / len(rows)
                                        for m in modes},
                'ranking_llm': ranker.stats(), 'config': config, 'run_dir': str(run_dir)}
