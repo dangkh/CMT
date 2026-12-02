@@ -3,15 +3,15 @@
 
 Different methods see different amounts of each user's TRAIN history:
   full     : all TRAIN interactions          -> Pop / LightGCN / SASRec (comemtree_baselines.py)
-  llm      : last H TRAIN items (H=20, ML=30) -> CoMemTree, Native, i2Agent, aMem4Rec, MemRec
+  llm      : last H TRAIN items (H=20)       -> CoMemTree, Native, i2Agent, aMem4Rec, MemRec
   allmrec  : last 20 TRAIN items             -> A-LLMRec (SASRec + LLM, capped at 20)
 For every view: #users, #interactions, #unique items, history length stats, and
 how many test candidates / targets never appear in that view's training items
 (cold items: a CF model cannot score them better than random).
 
 Usage (from the repo root):
-  python scripts/dataset_stats.py                       # CDs, Video_Games, ML
-  python scripts/dataset_stats.py --datasets CDs ML
+  python scripts/dataset_stats.py                       # Books, CDs, Video_Games
+  python scripts/dataset_stats.py --datasets Books CDs
 Writes results/dataset_stats/<DS>.json, summary.csv and summary.md.
 """
 from __future__ import annotations
@@ -132,7 +132,7 @@ def dataset_stats(name, data_root):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--datasets", nargs="+", default=["CDs", "Video_Games", "ML"])
+    ap.add_argument("--datasets", nargs="+", default=["Books", "CDs", "Video_Games"])
     ap.add_argument("--data-root", default="data")
     ap.add_argument("--output-dir", default="results/dataset_stats")
     a = ap.parse_args()

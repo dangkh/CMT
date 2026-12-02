@@ -1,8 +1,8 @@
 """Gemma-3-4B-it extraction of the behaviour memories (one call per 3-item window).
 
-The window prompt and the parsing of the answer are in bt4rec.behavior.how_v2 (default) or
-bt4rec.behavior.how_ctx (use_how("ctx", dataset): Books, Video_Games, CDs); this module loads the model, batches
-the windows, checkpoints every batch to a cache file and reads caches back.
+The window prompt and the parsing of the answer are in bt4rec.behavior.how (its domain and prompt version follow
+the dataset: use_dataset()); this module loads the model, batches the windows, checkpoints every batch to a cache
+file and reads caches back.
 """
 import json
 import os
@@ -11,32 +11,22 @@ from pathlib import Path
 
 from tqdm.auto import tqdm
 
-from bt4rec.behavior import how_ctx as _how_ctx
-from bt4rec.behavior import how_v2 as _how_v2
+from bt4rec.behavior import how as HOW
 from bt4rec.behavior import records as _records
 from bt4rec.behavior.parsing import enforce_structural_consistency
 from bt4rec.behavior.records import SCHEMA_TRAIN
 from bt4rec.behavior.windows import Window, cache_key
 
 BASE_PROMPT_VERSION = "dual_view_discriminative_behavior_v2_taxonomy"
-PROMPT_VERSION = BASE_PROMPT_VERSION + "_how_v2"
-# The same prompt under the name it had while the experiments ran; such caches are read as HOW v2.
-ACCEPTED_VERSIONS = (PROMPT_VERSION, BASE_PROMPT_VERSION + "_threads_v1")
-HOW = _how_v2  # module with configure / build_prompt / record_fields
+PROMPT_VERSION = BASE_PROMPT_VERSION + HOW.version_suffix("Books")
+ACCEPTED_VERSIONS = (PROMPT_VERSION,)
 
 
-def use_how(kind: str, dataset: str = "Books") -> None:
-    """Select the behaviour memory: "v2" (HOW v2) or "ctx" (HOW ctx of bt4rec.behavior.how_ctx; "books" is
-    the old name). The HOW ctx prompt (and its version) depends on the dataset's domain."""
-    global HOW, PROMPT_VERSION, ACCEPTED_VERSIONS
-    if kind in ("ctx", "books"):
-        HOW, PROMPT_VERSION = _how_ctx, BASE_PROMPT_VERSION + _how_ctx.version_suffix(dataset)
-        ACCEPTED_VERSIONS = (PROMPT_VERSION,)
-    elif kind == "v2":
-        HOW, PROMPT_VERSION = _how_v2, BASE_PROMPT_VERSION + "_how_v2"
-        ACCEPTED_VERSIONS = (PROMPT_VERSION, BASE_PROMPT_VERSION + "_threads_v1")
-    else:
-        raise ValueError(f"Unknown behaviour memory {kind!r} (v2 | ctx)")
+def use_dataset(dataset: str) -> None:
+    """Prompt version of the dataset's HOW domain (Books, Video_Games, CDs); caches of other versions are skipped."""
+    global PROMPT_VERSION, ACCEPTED_VERSIONS
+    PROMPT_VERSION = BASE_PROMPT_VERSION + HOW.version_suffix(dataset)
+    ACCEPTED_VERSIONS = (PROMPT_VERSION,)
 
 
 class BatchedGemmaExtractor:
@@ -193,5 +183,5 @@ def generation_config(args) -> dict:
 
 
 NAME = "gemma"
-DEFAULTS = {"model_name": "unsloth/gemma-3-4b-it-unsloth-bnb-4bit", "max_seq_length": 3072,
-            "max_new_tokens": 1024, "llm_batch_size": 8, "max_attempts": 1}
+DEFAULTS = {"model_name": "unsloth/gemma-3-4b-it-unsloth-bnb-4bit", **HOW.DEFAULTS,
+            "llm_batch_size": 8, "max_attempts": 1}

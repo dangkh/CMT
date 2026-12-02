@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Native LLM baseline = EXACTLY the ``native`` mode of CoMemTree (bt4rec.cli.run).
+"""Native LLM baseline (LLMRank): the ranking template of CoMemTree (bt4rec.cli.run) without any behaviour block.
 
-Same prompt template (``build_rank_prompt`` with no behaviour/HOW block), same system
+Same prompt template (``build_rank_prompt`` with no behaviour/HOW block and without the content-match rule of
+CoMemTree, i.e. the plain "history = supporting context" line), same system
 prompt, same C-label parser/repair policy, same Qwen2.5-7B ranker, same frozen
-history (last 20 TRAIN items; 30 for ML), same 1000 eval users and frozen 20
+history (last 20 TRAIN items), same 1000 eval users and frozen 20
 candidates. It needs no Tree or behaviour cache, so it can run before anything else
 and its ``native_rankings.jsonl`` can be fed to i2Agent as the ranking prior
 (``--initial-ranking-file``; rows store ``rankings.native``).
@@ -96,7 +97,7 @@ def main() -> None:
         hist = [get_item_info(x, items) for x in as_str_list(seqs[uid].get("train"))[-a.history_size:]]
         cmeta = [get_item_info(x, items) for x in cand_ids]
         prompt = build_rank_prompt(history_items=hist, candidate_items=cmeta,
-                                   latest_behavior=None, predicted_transition=None)
+                                   latest_behavior=None, predicted_transition=None, content_rule=False)
         jobs.append({"user_id": uid, "prebuilt_prompt": prompt, "candidate_items": cmeta,
                      "candidate_ids": cand_ids, "targets": targets, "history_items": hist})
     print(f"[NATIVE] {a.dataset}: users={len(jobs)} history={a.history_size} "
@@ -132,7 +133,7 @@ def main() -> None:
                "parse_quality": {"parse_complete_count": complete,
                                  "parse_complete_rate": complete / max(1, len(rows))},
                "ranking_llm": ranker.stats(), "config": vars(a),
-               "prompt": "identical to bt4rec.cli.run --modes native"}
+               "prompt": "build_rank_prompt(content_rule=False): the CoMemTree template without behaviour blocks or content rule"}
     dump_json(out / "summary.json", summary)
     cost.write(out / "cost_summary.json", users,
                memory=memory_block(0, {u: 0 for u in users}, scope="none",

@@ -1,4 +1,4 @@
-# Default hyper-parameters for bt4rec.cli.build_tree (override with env vars / EXTRA_ARGS in scripts/03_build_tree.sh)
+# Hyper-parameters of the behaviour Tree (bt4rec.cli.build_tree), passed by scripts/02_comemtree.sh <dataset> tree
 num_clusters: 50
 cluster_mode: global              # constrained = mechanism-constraint ablation (see constraint_level)
 constraint_level: mechanism       # used only with cluster_mode: constrained

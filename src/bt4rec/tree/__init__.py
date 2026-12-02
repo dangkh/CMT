@@ -1,1 +1,1 @@
-"""CoMemTree v2 states, tree and candidate scoring (comemtree); V1 Tree build / mapping / query for Books."""
+"""Behaviour Tree: state clustering, the reverse suffix tree, mapping of new windows and the next-state query."""

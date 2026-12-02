@@ -2,12 +2,12 @@
 
 Mọi script chạy từ thư mục gốc repo (`python baseline/<file>.py --dataset <DS>`), tự đọc
 `configs/datasets/<DS>.yaml`: 1000 eval user (`data/<DS>/protocol/eval_users_1000.json`),
-20 candidate frozen, history = 20 TRAIN item (ML = 30). Kết quả ghi vào `results/baselines/<DS>/...`.
+20 candidate frozen, history = 20 TRAIN item. Kết quả ghi vào `results/baselines/<DS>/...`.
 Không cần đặt `PYTHONPATH` (script tự thêm `src/`).
 
 | File | Phương pháp | Output chính |
 |---|---|---|
-| `native_llm.py` | Native = **đúng mode `native` của CoMemTree** (cùng prompt, parser, Qwen) | `native/native_rankings.jsonl` |
+| `native_llm.py` | LLMRank = template xếp hạng của CoMemTree, không có khối hành vi và không có quy tắc nội dung (cùng parser, Qwen) | `native/native_rankings.jsonl` |
 | `i2agent.py --variant prior` | i2Agent rerank trên ranking Native (`base_recommender_ranking_prior`) | `i2agent_prior/` |
 | `i2agent.py --variant direct` | i2Agent chấm thẳng 20 candidate, không có prior Native | `i2agent_direct/` |
 | `amem_build_memory.py` | aMem4Rec: global memory epsilon-net + co-occurrence, dựng từ `precomputed/<DS>/train_shared.jsonl` (chính behaviour CoMemTree dùng để build Tree) | `amem/global_memory.json` |
@@ -39,5 +39,5 @@ Không cần đặt `PYTHONPATH` (script tự thêm `src/`).
 | A-LLMRec | 1; offline: Stage-2 training pass (epochs × user) | 0 (tham số) |
 | Random/Pop/LightGCN/SASRec | 0 | 0 (ghi số tham số) |
 
-CoMemTree (`python -m bt4rec.cli.run`) giờ cũng ghi `cost_summary.json` trong run dir
-(`by_mode`, `upstream_reused`, `memory`) và token chính xác theo từng user trong `rankings.jsonl`.
+CoMemTree (`python -m bt4rec.cli.run`) ghi thống kê lời gọi LLM xếp hạng trong `summary.json` (`ranking_llm`);
+số lời gọi Gemma để trích hành vi (1 lần mỗi cửa sổ) in ra ở bước `bash scripts/02_comemtree.sh <DS> plan`.

@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
-# content_rule (Books, `content_rule: true` in the dataset config): the history is matched at content level
-# instead of being "supporting context and tie-breaking evidence" (on Books the title cosine alone is as strong as
-# the LLM). The same text is used by every mode of the run.
+# Content-match rule: the history is matched at content level (same series / author / specific topic), and the
+# behaviour (WHAT / HOW) decides which part of the history the next choice continues. Same text in every mode.
 CONTENT_RULE_TEXT = (
     "- CONTENT MATCH: a candidate whose title/category closely matches a history item (same series,\n"
     "  same author, same specific topic or subgenre) is strong evidence for the next choice. Check every\n"
-    "  history item, not only the latest ones.\n")
+    "  history item, not only the latest ones.\n"
+    "- Use the behavior and the transition to decide WHICH part of the history the next choice is\n"
+    "  most likely to continue, return to or move away from.\n")
+CONTENT_STEP_TEXT = ("   Then prefer candidates that match, in content (series, author, topic), the part of the\n"
+                     "   history that this expected preference continues or returns to.\n")
 
 
 def format_history(
@@ -48,15 +51,19 @@ def build_rank_prompt(
     predicted_transition: Optional[
         List[Dict[str, Any]]
     ],
-    content_rule: bool = False,
+    content_rule: bool = True,
 ) -> str:
     """
-    ONE controlled template for Native / Latest-only / Tree.
+    ONE template for native and tree (bt4rec.cli.run). content_rule=False keeps the plain line "history =
+    supporting context and tie-breaking evidence": the LLMRank baseline (baseline/native_llm.py).
 
     The only difference across conditions is which evidence blocks are populated.
     Candidate labels C01..Cxx are used only as stable ranking handles.
     """
     n = len(candidate_items)
+    history_rule = CONTENT_RULE_TEXT if content_rule else (
+        "- Use recent history as supporting context and tie-breaking evidence.\n")
+    content_step = CONTENT_STEP_TEXT if content_rule else ""
 
     latest_block = (
         "Not provided."
@@ -109,16 +116,6 @@ def build_rank_prompt(
             )
             + "]"
         )
-
-    if content_rule:
-        history_rule = CONTENT_RULE_TEXT + (
-            "- Use the behavior and the transition to decide WHICH part of the history the next choice is\n"
-            "  most likely to continue, return to or move away from.\n")
-        content_step = ("   Then prefer candidates that match, in content (series, author, topic), the part of the\n"
-                        "   history that this expected preference continues or returns to.\n")
-    else:
-        history_rule = "- Use recent history as supporting context and tie-breaking evidence.\n"
-        content_step = ""
 
     return f"""You are ranking candidate items for the user's NEXT choice.
 
@@ -176,10 +173,10 @@ Return ALL labels; do not stop after the top few candidates.
 """
 
 
-def controlled_prompt(history_items, candidate_items, latest, how, content_rule=False):
+def controlled_prompt(history_items, candidate_items, latest, how):
     """The ranking template with section 3 holding the HOW guidance (the template of the original paper)."""
     prompt = build_rank_prompt(history_items=history_items, candidate_items=candidate_items,
-                               latest_behavior=latest, predicted_transition=None, content_rule=content_rule)
+                               latest_behavior=latest, predicted_transition=None)
     old = '3) PREDICTED NEXT TRANSITION — HOW the current preference is expected to evolve\nNot provided.'
     val = (json.dumps(how, ensure_ascii=False, indent=2) if how is not None else 'Not provided.')
     new = '3) ADDITIONAL BEHAVIOR GUIDANCE — possible HOW evolution of the current preference\n' + val
@@ -197,61 +194,3 @@ def controlled_prompt(history_items, candidate_items, latest, how, content_rule=
     assert 'higher collaborative probability' not in prompt
     return prompt
 
-
-# ---- History-anchored template (default of bt4rec.cli.run) ----
-# Same sections as controlled_prompt; only the evidence priority changes: the item history is
-# the primary evidence (matched directly at title level), the WHAT summary is a possibly lossy
-# aid, and HOW guidance is unchanged. Motivation: on Video_Games the WHAT summary drops
-# franchise / platform, and the controlled rule "history = tie-breaking evidence" hurt.
-_HIST_REPLACEMENTS = (
-    ("This is the user's observed item history.\n",
-     "This is the user's observed item history (older to newer). It is the PRIMARY evidence.\n"),
-    ("- The LATEST OBSERVED BEHAVIOR is the semantic anchor: it describes WHAT content\n"
-     "  the target user currently prefers.\n",
-     "- RECENT HISTORY is the primary evidence. Match candidates directly against the history\n"
-     "  titles: the same series/franchise, creator/artist, platform/format and item type\n"
-     "  (e.g. a game vs. an accessory) are strong signals.\n"
-     "- The LATEST OBSERVED BEHAVIOR is a short, possibly lossy summary of the latest items;\n"
-     "  use it together with the history, never instead of it.\n"),
-    # controlled_prompt deletes the "multiple predicted transitions" rule but keeps its "- ",
-    # so the base line reads "- - Use recent history ..."; drop the whole line here.
-    ("- - Use recent history as supporting context and tie-breaking evidence.\n", ""),
-    ("1. Infer the target user's current semantic preference from the available personal evidence.\n",
-     "1. Infer the target user's current preference from the history first, refined by the\n"
-     "   latest behavior summary.\n"),
-    ("3. Rank candidates that best instantiate the resulting expected NEXT preference.\n",
-     "3. Rank candidates that best match the resulting expected NEXT preference, preferring\n"
-     "   direct title-level matches with the history.\n"),
-)
-
-
-def controlled_hist_prompt(history_items, candidate_items, latest, how):
-    """controlled_prompt with the item history as the primary evidence (see _HIST_REPLACEMENTS)."""
-    prompt = controlled_prompt(history_items, candidate_items, latest, how)
-    for old, new in _HIST_REPLACEMENTS:
-        if prompt.count(old) != 1:
-            raise RuntimeError(f'controlled template changed; cannot build the history-anchored prompt: {old[:50]!r}')
-        prompt = prompt.replace(old, new, 1)
-    return prompt
-
-
-# ---- Collaborative shortlist (CoMemTree) ----
-SHORTLIST_NOTE = ('The candidates below are a shortlist chosen by collaborative memory and are LISTED BEST FIRST: C01 '
-                  'is the candidate whose relation to the history best matches what users in the same situation chose '
-                  'next, then C02, and so on. This order is a strong prior that is usually right: keep it unless your '
-                  'own judgment of content fit with the history clearly prefers another candidate.')
-_ORDERED_RULES = (('- Candidate input order is RANDOM and has no ranking meaning.',
-                   '- Candidates are listed best first by collaborative memory (see the note above).'),
-                  ('- CANDIDATE LABELS (C01, C02, ...) are arbitrary handles and carry no preference signal.',
-                   '- CANDIDATE LABELS follow the collaborative-memory order (C01 = its best).'))
-
-
-def ordered_shortlist_prompt(history_items, shortlist_items, latest, how, template='hist'):
-    """Shortlist listed in the scorer's order (best first); the same text for every score source."""
-    build = controlled_hist_prompt if template == 'hist' else controlled_prompt
-    p = build(history_items, shortlist_items, latest, {**how, 'shortlist_note': SHORTLIST_NOTE})
-    for old, new in _ORDERED_RULES:
-        if p.count(old) != 1:
-            raise RuntimeError(f'ordered shortlist: prompt rule not found once: {old!r}')
-        p = p.replace(old, new, 1)
-    return p

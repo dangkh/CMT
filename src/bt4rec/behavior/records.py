@@ -1,5 +1,4 @@
-"""Packing of train/test behavior records. Backend-independent: the prompt
-version is passed in by the caller (behavior/gemma.py or behavior/qwen.py)."""
+"""Packing of train/test behavior records; the prompt version is passed in by the caller (behavior/gemma.py)."""
 import argparse
 import hashlib
 import json
@@ -38,9 +37,6 @@ def to_test_behavior(rec: dict, uid: str, i: int, prompt_version: str) -> dict:
             "direction", "confidence", "consistency_adjustments", "structural_evidence",
             "pattern_description", "keywords"]
     out = {k: rec.get(k) for k in keys}
-    steps = rec.get("how_steps", rec.get("thread_steps"))
-    if steps is not None:  # --behavior-domain how_v2 (personal view, item ids)
-        out["how_steps"] = steps
     out.update(task_id=f"{uid}_W{i}", window_index=i,
                behavior_prompt_version=prompt_version)
     return out

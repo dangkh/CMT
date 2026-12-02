@@ -7,4 +7,5 @@ protocol_dir: data/CDs/protocol
 eval_users: data/CDs/protocol/eval_users_1000.json
 train_users: data/CDs/protocol/train_users_1000.json
 candidate_file: data/CDs/protocol/user_candidates_testpool1000_seed42.json
-how_v2_dir: precomputed/CDs_how_v2          # HOW v2 behaviour memories (bt4rec.cli.precompute)
+how_dir: precomputed/CDs_how     # behaviour memories (bt4rec.cli.precompute)
+tree_dir: trees/CDs_tree         # behaviour Tree (bt4rec.cli.build_tree, configs/tree.yaml)
