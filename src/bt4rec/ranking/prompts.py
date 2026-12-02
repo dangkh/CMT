@@ -3,6 +3,13 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
+# content_rule (Books, `content_rule: true` in the dataset config): the history is matched at content level
+# instead of being "supporting context and tie-breaking evidence" (on Books the title cosine alone is as strong as
+# the LLM). The same text is used by every mode of the run.
+CONTENT_RULE_TEXT = (
+    "- CONTENT MATCH: a candidate whose title/category closely matches a history item (same series,\n"
+    "  same author, same specific topic or subgenre) is strong evidence for the next choice. Check every\n"
+    "  history item, not only the latest ones.\n")
 
 
 def format_history(
@@ -41,6 +48,7 @@ def build_rank_prompt(
     predicted_transition: Optional[
         List[Dict[str, Any]]
     ],
+    content_rule: bool = False,
 ) -> str:
     """
     ONE controlled template for Native / Latest-only / Tree.
@@ -102,6 +110,16 @@ def build_rank_prompt(
             + "]"
         )
 
+    if content_rule:
+        history_rule = CONTENT_RULE_TEXT + (
+            "- Use the behavior and the transition to decide WHICH part of the history the next choice is\n"
+            "  most likely to continue, return to or move away from.\n")
+        content_step = ("   Then prefer candidates that match, in content (series, author, topic), the part of the\n"
+                        "   history that this expected preference continues or returns to.\n")
+    else:
+        history_rule = "- Use recent history as supporting context and tie-breaking evidence.\n"
+        content_step = ""
+
     return f"""You are ranking candidate items for the user's NEXT choice.
 
 AVAILABLE SIGNALS
@@ -127,8 +145,7 @@ INTERPRETATION RULES
 - Do NOT replace the target user's semantic preference with content from another user.
 - If multiple predicted transitions are provided, earlier entries have higher
   collaborative probability and should receive more weight.
-- Use recent history as supporting context and tie-breaking evidence.
-- Candidate input order is RANDOM and has no ranking meaning.
+{history_rule}- Candidate input order is RANDOM and has no ranking meaning.
 - Base matching only on information actually shown in history, behavior, transition,
   title, and category.
 - CANDIDATE LABELS (C01, C02, ...) are arbitrary handles and carry no preference signal.
@@ -141,7 +158,7 @@ DECISION PROCEDURE
 1. Infer the target user's current semantic preference from the available personal evidence.
 2. If a predicted transition is provided, apply its mechanism/scope/trajectory to that
    current semantic preference.
-3. Rank candidates that best instantiate the resulting expected NEXT preference.
+{content_step}3. Rank candidates that best instantiate the resulting expected NEXT preference.
 4. Rank all remaining candidates by decreasing compatibility.
 
 OUTPUT REQUIREMENTS
@@ -159,10 +176,10 @@ Return ALL labels; do not stop after the top few candidates.
 """
 
 
-def controlled_prompt(history_items, candidate_items, latest, how):
+def controlled_prompt(history_items, candidate_items, latest, how, content_rule=False):
     """The ranking template with section 3 holding the HOW guidance (the template of the original paper)."""
     prompt = build_rank_prompt(history_items=history_items, candidate_items=candidate_items,
-                               latest_behavior=latest, predicted_transition=None)
+                               latest_behavior=latest, predicted_transition=None, content_rule=content_rule)
     old = '3) PREDICTED NEXT TRANSITION — HOW the current preference is expected to evolve\nNot provided.'
     val = (json.dumps(how, ensure_ascii=False, indent=2) if how is not None else 'Not provided.')
     new = '3) ADDITIONAL BEHAVIOR GUIDANCE — possible HOW evolution of the current preference\n' + val

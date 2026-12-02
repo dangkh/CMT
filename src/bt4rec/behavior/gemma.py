@@ -1,7 +1,8 @@
-"""Gemma-3-4B-it extraction of the HOW v2 behaviour memories (one call per 3-item window).
+"""Gemma-3-4B-it extraction of the behaviour memories (one call per 3-item window).
 
-The window prompt and the parsing of the answer are in bt4rec.behavior.how_v2; this module loads the model,
-batches the windows, checkpoints every batch to a cache file and reads caches back.
+The window prompt and the parsing of the answer are in bt4rec.behavior.how_v2 (default) or
+bt4rec.behavior.how_books (Books, use_how("books")); this module loads the model, batches the windows,
+checkpoints every batch to a cache file and reads caches back.
 """
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from tqdm.auto import tqdm
 
+from bt4rec.behavior import how_books as _how_books
 from bt4rec.behavior import how_v2 as _how_v2
 from bt4rec.behavior import records as _records
 from bt4rec.behavior.parsing import enforce_structural_consistency
@@ -20,6 +22,20 @@ BASE_PROMPT_VERSION = "dual_view_discriminative_behavior_v2_taxonomy"
 PROMPT_VERSION = BASE_PROMPT_VERSION + "_how_v2"
 # The same prompt under the name it had while the experiments ran; such caches are read as HOW v2.
 ACCEPTED_VERSIONS = (PROMPT_VERSION, BASE_PROMPT_VERSION + "_threads_v1")
+HOW = _how_v2  # module with configure / build_prompt / record_fields
+
+
+def use_how(kind: str) -> None:
+    """Select the behaviour memory: "v2" (HOW v2) or "books" (HOW ctx of bt4rec.behavior.how_books)."""
+    global HOW, PROMPT_VERSION, ACCEPTED_VERSIONS
+    if kind == "books":
+        HOW, PROMPT_VERSION = _how_books, BASE_PROMPT_VERSION + _how_books.VERSION_SUFFIX
+        ACCEPTED_VERSIONS = (PROMPT_VERSION,)
+    elif kind == "v2":
+        HOW, PROMPT_VERSION = _how_v2, BASE_PROMPT_VERSION + "_how_v2"
+        ACCEPTED_VERSIONS = (PROMPT_VERSION, BASE_PROMPT_VERSION + "_threads_v1")
+    else:
+        raise ValueError(f"Unknown behaviour memory {kind!r} (v2 | books)")
 
 
 class BatchedGemmaExtractor:
@@ -138,7 +154,7 @@ def infer_missing(tasks: dict[str, Window], cache: dict[str, dict], args, cache_
         for offset in range(0, len(keys), args.llm_batch_size):
             batch_keys = keys[offset:offset + args.llm_batch_size]
             # window prompt with the preceding train history as reference
-            parts = {k: _how_v2.build_prompt(tasks[k]) for k in batch_keys}
+            parts = {k: HOW.build_prompt(tasks[k]) for k in batch_keys}
             responses, _ = extractor.generate_batch(
                 prompts=[parts[k][0] for k in batch_keys], max_new_tokens=args.max_new_tokens,
                 temperature=1.0, top_p=0.95, top_k=64, do_sample=False,
@@ -150,7 +166,7 @@ def infer_missing(tasks: dict[str, Window], cache: dict[str, dict], args, cache_
             calls += 1
             for key, response in zip(batch_keys, responses):
                 w = tasks[key]
-                f = _how_v2.record_fields(w, response, parts[key][1], parts[key][2])
+                f = HOW.record_fields(w, response, parts[key][1], parts[key][2])
                 failures += not f["parse_ok"]
                 _, _, _, adj, ev = enforce_structural_consistency(f["mechanism"], f["scope"], f["direction"], w.items)
                 cache[key] = {"schema_version": SCHEMA_TRAIN, "behavior_prompt_version": PROMPT_VERSION,

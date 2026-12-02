@@ -4,14 +4,24 @@
 Collaborative behaviour memory for LLM-based sequential recommendation.
 
 1. **Behaviour memory.** A user's recent items are cut into 3-item windows. One LLM call per window
-   (Gemma-3-4B-it) describes **WHAT** the user prefers in the window and **HOW** each window item relates to
-   the user's earlier items: which aspects (series, platform, genre, ...) it continues and from which items,
-   and which new aspect it opens.
+   (Gemma-3-4B-it) describes **WHAT** the user prefers in the window and **HOW** the window relates to the
+   user's earlier items.
 2. **Collaborative tree.** Windows are grouped into behaviour states. A reverse suffix tree over the state
-   sequences of many users learns which state tends to come next, and every candidate item is scored by how
-   well it fits the predicted next state.
-3. **Ranking.** An LLM ranker (Qwen2.5-7B-Instruct) ranks 20 frozen candidates with one call per user. The prompt
-   shows the user's history, WHAT and HOW, and the top-10 candidates by tree score listed best first.
+   sequences of many users learns which state tends to come next.
+3. **Ranking.** An LLM ranker (Qwen2.5-7B-Instruct) ranks 20 frozen candidates with one call per user, with the
+   user's history, the WHAT of the latest window and the collaborative tree's prediction in the prompt.
+
+Two settings share these steps; `configs/datasets/<dataset>.yaml` selects one (`how` and `tree`):
+
+| | CDs, Video_Games (`how: v2`, `tree: score`) | Books (`how: books`, `tree: how`) |
+|---|---|---|
+| HOW | per window item: the aspects (series, platform, genre, ...) it continues from earlier items and the aspects it opens | four slots per window (history / topic / series / side); mechanism / scope / direction derived from them in code |
+| Tree | states from content-free HOW vectors; every candidate is scored by how well it fits the predicted next states | V1 Tree (`configs/tree.yaml`): states from the HOW text, the tree predicts the next HOW |
+| In the prompt | the top-10 candidates by tree score, listed best first | the predicted HOW next to the latest WHAT; all candidates in the frozen order; content-match rule |
+
+Books is handled differently because the next book is mostly decided by content (the same series, topic or
+author as an earlier book): a title-embedding similarity alone is as strong as the LLM ranker, and candidate
+scores from content-free states only push the LLM towards a weaker order.
 
 ## Installation
 
@@ -45,9 +55,10 @@ evaluation users), `train_users_1000.json` (the same ids: only `train` events ar
 `user_candidates_testpool1000_seed42.json` (`{user_id: {"target": [test_item], "candidates": [20 item ids]}}`:
 the test item and 19 negatives, in a fixed order) and `frozen_protocol_summary.json`.
 
-Behaviour memories go to `precomputed/<dataset>_how_v2/`, tree scores to `results/tree_scores_<dataset>.json`,
-ranking runs to `results/comemtree/`. Paths are set in `configs/datasets/<dataset>.yaml`. Books uses the item
-title only (the information the baselines get).
+Behaviour memories go to `precomputed/<dataset>_how_v2/` (Books: `precomputed/Books_how_books/`), tree scores to
+`results/tree_scores_<dataset>.json` (Books: the V1 Tree in `trees/Books_how_books/`), ranking runs to
+`results/comemtree/`. Paths are set in `configs/datasets/<dataset>.yaml`. Books uses the item title only (the
+information the baselines get).
 
 ## Quick start (local machine)
 
@@ -58,21 +69,24 @@ DS=Video_Games                                            # CDs | Video_Games | 
 bash scripts/01_prepare_protocol.sh $DS                   # 1. frozen users and candidates (CPU)
 bash scripts/02_comemtree.sh $DS plan                     #    how many windows will be extracted (no GPU)
 CUDA_VISIBLE_DEVICES=0 bash scripts/02_comemtree.sh $DS precompute   # 2. behaviour memories (GPU, a few hours)
-bash scripts/02_comemtree.sh $DS score                    # 3. collaborative tree and candidate scores (CPU, minutes)
+bash scripts/02_comemtree.sh $DS tree                     # 3. collaborative tree (CDs / Video_Games: CPU, minutes;
+                                                          #    Books: V1 Tree, GPU for the embeddings, minutes)
 bash scripts/02_comemtree.sh $DS prompts                  #    check the prompts of 10 users (no LLM)
 CUDA_VISIBLE_DEVICES=0 bash scripts/02_comemtree.sh $DS main         # 4. ranking, native and tree (GPU, ~30 min per mode)
 ```
 
 Results are in `results/comemtree/<run>/summary.json`. If the behaviour memories are provided
-(`precomputed/<DS>_how_v2/train_shared.jsonl` and `test_shared.jsonl`), skip step 2.
+(`train_shared.jsonl` and `test_shared.jsonl` in the dataset's memory folder), skip step 2.
 
 Every script prints the command it runs (`[CMD] ...`); `DRY_RUN=1` prints without running. The same steps without
 the wrapper:
 
 ```bash
 python -m bt4rec.cli.prepare_protocol --dataset $DS --sizes 100,300,500,1000 --seed 42
-python -m bt4rec.cli.precompute --dataset $DS
-python -m bt4rec.cli.score_tree --dataset $DS
+python -m bt4rec.cli.precompute --dataset $DS               # --how v2 | books (default from the config)
+python -m bt4rec.cli.score_tree --dataset $DS               # CDs / Video_Games
+python -m bt4rec.cli.build_tree --input precomputed/Books_how_books/train_shared.jsonl \
+    --output-dir trees/Books_how_books                       # Books (02_comemtree.sh tree passes configs/tree.yaml)
 python -m bt4rec.cli.run --dataset $DS --modes native,tree
 ```
 
@@ -106,8 +120,9 @@ A=$(job cmt_p0 04:00:00 SHARD=0/2 bash scripts/02_comemtree.sh $DS precompute)
 B=$(job cmt_p1 04:00:00 SHARD=1/2 bash scripts/02_comemtree.sh $DS precompute)
 DEP=$A:$B job cmt_merge 01:00:00 bash scripts/02_comemtree.sh $DS precompute
 
-# when the merge job has finished: tree scores on the login node (CPU), then the ranking job
-bash scripts/02_comemtree.sh $DS score
+# when the merge job has finished: the tree, then the ranking job
+bash scripts/02_comemtree.sh $DS tree                     # CDs / Video_Games: on the login node (CPU)
+# Books: the V1 Tree embeds 5k windows, run it as a job:  T=$(job cmt_tree 00:30:00 bash scripts/02_comemtree.sh Books tree)
 job cmt_rank 02:00:00 RUN_DIR=results/comemtree/${DS}_main bash scripts/02_comemtree.sh $DS main
 
 qstat -u $USER                                            # job status
@@ -122,12 +137,16 @@ ranking resumes in the same `RUN_DIR` with `EXTRA_ARGS=--resume`.
 | Mode | Prompt | Candidates shown |
 |---|---|---|
 | `native` | history and candidates only (LLMRank) | all 20, frozen order |
-| `tree` | history, WHAT and HOW of the latest window, note on the collaborative order | top 10 by tree score, best first |
+| `tree`, CDs / Video_Games | history, WHAT and HOW of the latest window, note on the collaborative order | top 10 by tree score, best first |
+| `tree`, Books | history, WHAT of the latest window, HOW predicted by the V1 Tree (the paper's template) | all 20, frozen order |
 
-Both modes use the same history (the last 20 `train` items; 30 for ML), output format (a JSON list of candidate
-labels) and parser. In `tree`, after the LLM ranks the shortlist, the other 10 candidates follow in tree-score
-order. Options: `SHORTLIST` (default 10); `TEMPLATE=hist` (default, the item history is the primary evidence) or
-`TEMPLATE=paper` (the latest WHAT is the anchor).
+All modes use the same history (the last 20 `train` items; 30 for ML), output format (a JSON list of candidate
+labels) and parser. In `tree` on CDs / Video_Games, after the LLM ranks the shortlist, the other 10 candidates
+follow in tree-score order. Options: `SHORTLIST` (default 10); `TEMPLATE=hist` (default, the item history is the
+primary evidence) or `TEMPLATE=paper` (the latest WHAT is the anchor). On Books (`content_rule: true`) the
+template of both modes replaces "history = supporting context and tie-breaking evidence" with a content-match rule:
+a candidate of the same series / author / specific topic as any history item is strong evidence, and the
+behaviour guidance decides which part of the history the next choice continues.
 
 ## How it works
 
@@ -173,31 +192,67 @@ non-overlapping windows of 3 items, oldest first; if the count is not a multiple
 titles, e.g. `#20 "Halo 4": continues the series thread of #12 "Halo 3" (earlier)`. The note says the shortlist is
 listed best first by collaborative memory and that this order is a strong prior the LLM may change.
 
+### Books
+
+**Behaviour memory** (`bt4rec/behavior/how_books.py`, `--how books`). Same windows; the prompt shows the earlier
+history as reference and the 3 window items, and asks for WHAT (a concrete reading preference: genre / topic,
+fiction or not, audience, series and volume, author when visible) and four slots, one value each, never
+"unknown":
+
+| Slot | Values | Question |
+|---|---|---|
+| history | same / related / different / none | is the window's genre / topic already in the earlier history (checked item by item)? |
+| topic | same / related / different | do the window items share one genre / topic? |
+| series | same / none | do two different window items name the same series? |
+| side | fiction / nonfiction / mixed | |
+
+`trajectory_signature` is the slot string, e.g. `history: related; topic: same; series: none; side: fiction`.
+mechanism / scope / direction are derived in code, first matching rule: an item repeated -> repetition; series
+same -> collection expansion; history different -> shifting (topic same) or cross-category exploration; topic
+different -> cross-category exploration; history related -> adjacent exploration (topic same) or broadening;
+topic related -> broadening; otherwise persistence. Generation: `max_seq_length` 4096, `max_new_tokens` 384 (a
+shorter limit truncates the end of long prompts).
+
+**V1 Tree** (`bt4rec.cli.build_tree`, `configs/tree.yaml`). The HOW text of every window (`structured_combined`:
+mechanism, scope, direction, signature) is embedded with Qwen3-Embedding-0.6B and grouped by K-means (K = 50) into
+states, each represented by its medoid. A reverse suffix tree over every user's state sequence (contexts up to
+5 states, per-user counts, smoothing kappa = 5, nodes kept with >= 3 users / 3 occurrences and a next-state
+distribution at JSD >= 0.05 from the parent) stores the next-state distribution.
+
+**Ranking.** The user's windows are mapped to the nearest state (the same text and rule as the build), the tree
+returns the most likely next state for the deepest supported context, and its HOW (mechanism, scope, signature)
+is shown as "ADDITIONAL BEHAVIOR GUIDANCE" next to the latest WHAT, with the 20 candidates in the frozen order.
+
 ## Outputs
 
-- `results/tree_scores_<DS>.json`: per user, the 20 candidates and their tree scores; the chosen K, order and
-  smoothing; the learned states. `score_tree` also prints the scores alone (no LLM) with paired bootstrap tests.
+- `results/tree_scores_<DS>.json` (CDs / Video_Games): per user, the 20 candidates and their tree scores; the chosen
+  K, order and smoothing; the learned states. `score_tree` also prints the scores alone (no LLM) with paired
+  bootstrap tests.
+- `trees/Books_how_books/` (Books): `behavior_states.json`, `behavior_state_embeddings.npy`, `behavior_tree.json`,
+  `memory_state_assignments.jsonl` and `tree_stats.json` of the V1 Tree.
 - `results/comemtree/<run>/summary.json`: Hit@K, NDCG@K, MRR per mode, `tree - native` with paired bootstrap,
   parse rate, configuration.
-- `results/comemtree/<run>/rankings.jsonl`: per user, the evidence shown, the tree shortlist, and for every mode the
-  LLM output, the final ranking and `target_rank`.
+- `results/comemtree/<run>/rankings.jsonl`: per user, the evidence shown (WHAT, HOW, the tree shortlist or the
+  predicted Books state), and for every mode the LLM output, the final ranking and `target_rank`.
 - `results/comemtree/<run>/prompt_example.txt`: the filled-in prompt of every mode for one user.
 
 ## Repository layout
 
 ```
-configs/datasets/   one file per dataset: paths, history size, window size
-scripts/            01_prepare_protocol.sh, 02_comemtree.sh (plan | precompute | score | prompts | test | main),
+configs/datasets/   one file per dataset: paths, history size, window size, behaviour memory / tree kind
+configs/tree.yaml   hyper-parameters of the V1 Tree (Books)
+scripts/            01_prepare_protocol.sh, 02_comemtree.sh (plan | precompute | tree | prompts | test | main),
                     dataset_stats.py
 src/bt4rec/
   data/        frozen protocol, items, candidates, behaviour cache
-  behavior/    windows, behaviour prompt and parsing (how_v2.py), Gemma batching (gemma.py)
-  guidance/    item facts from metadata (attrs.py)
-  tree/        behaviour states, collaborative tree, candidate scores (comemtree.py)
-  llm/         Qwen2.5 list ranker
+  behavior/    windows, behaviour prompts and parsing (how_v2.py; Books: how_books.py), Gemma batching (gemma.py)
+  guidance/    item facts from metadata (attrs.py); HOW fields of a state (sources.py)
+  tree/        CoMemTree v2 states / tree / candidate scores (comemtree.py); V1 Tree build, state mapping and
+               query for Books (clustering, builder, memories, embeddings, vocab, assign, query, stats)
+  llm/         Qwen2.5 list ranker, embedding encoder
   ranking/     prompts and output parser
   eval/        metrics, paired bootstrap, cost accounting
-  cli/         prepare_protocol, precompute, score_tree, run
+  cli/         prepare_protocol, precompute, score_tree, build_tree, run
 baseline/           LLMRank (native), i2Agent, MemRec, aMem4Rec, A-LLMRec, Random / Pop / LightGCN / SASRec
 tests/              unit tests on synthetic data (CPU): python -m unittest tests.test_core
 ```

@@ -5,14 +5,20 @@ user and mode.
 Modes (--modes)
 ---------------
   native  history and candidates only (LLMRank); needs neither behaviour memories nor scores
-  tree    CoMemTree: the prompt shows the user's latest window (WHAT and HOW v2); the top --shortlist
-          candidates by the collaborative tree score are LISTED BEST FIRST, the LLM ranks them, and the other
-          candidates follow in score order
+  tree    CoMemTree. How the collaborative tree enters the prompt depends on `tree` in the dataset config:
+          score (CDs, Video_Games; CoMemTree v2): the prompt shows the user's latest window (WHAT and HOW v2);
+                the top --shortlist candidates by the collaborative tree score are LISTED BEST FIRST, the LLM
+                ranks them, and the other candidates follow in score order
+          how   (Books; V1 Tree): the latest window is mapped to its behaviour state, the V1 Tree
+                (bt4rec.cli.build_tree) predicts the next state, and its HOW is shown next to the latest WHAT
+                in the paper's template; all candidates in the frozen order
+          `content_rule: true` (Books) adds the content-match rule to the template of every mode
 
 Inputs
 ------
---precomputed-behaviors  HOW v2 memories, <how_v2_dir>/test_shared.jsonl (bt4rec.cli.precompute)
---cand-scores            candidate scores, results/tree_scores_<dataset>.json (bt4rec.cli.score_tree)
+--precomputed-behaviors  behaviour memories, <how_dir>/test_shared.jsonl (bt4rec.cli.precompute)
+--cand-scores            tree=score: candidate scores, results/tree_scores_<dataset>.json (bt4rec.cli.score_tree)
+--tree-dir               tree=how: the V1 Tree, `tree_dir` of the dataset config (bt4rec.cli.build_tree)
 
     python -m bt4rec.cli.run --dataset Video_Games --modes native,tree
 """
@@ -31,12 +37,12 @@ from tqdm.auto import tqdm
 from bt4rec.behavior import how_v2 as H
 from bt4rec.common.io import append_jsonl, dump_json, load_json, load_user_ids_file, processed_users_from_jsonl, read_jsonl
 from bt4rec.common.seeding import set_seed
-from bt4rec.config import load_dataset_config
+from bt4rec.config import how_dir, load_dataset_config, tree_kind
 from bt4rec.data.behavior_cache import latest_behavior_view, load_precomputed_behaviors
 from bt4rec.data.candidates import get_candidates_for_user, load_candidate_file
 from bt4rec.data.items import as_str_list, get_item_info, normalize_items
 from bt4rec.eval.metrics import aggregate_mode, metric_gain, paired_bootstrap, target_rank
-from bt4rec.ranking.prompts import build_rank_prompt, ordered_shortlist_prompt
+from bt4rec.ranking.prompts import build_rank_prompt, controlled_prompt, ordered_shortlist_prompt
 
 SCHEMA_VERSION = 'bt4rec_comemtree_v1'
 RANK_PROMPT_VERSION = 'comemtree_list_v1'
@@ -50,8 +56,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument('--modes', default='native,tree', help='comma list of: native, tree')
     p.add_argument('--data-root', default='data')
     p.add_argument('--precomputed-behaviors', default=None,
-                   help='default: <how_v2_dir of the dataset config>/test_shared.jsonl')
-    p.add_argument('--cand-scores', default=None, help='default: results/tree_scores_<dataset>.json')
+                   help='default: <how_dir of the dataset config>/test_shared.jsonl')
+    p.add_argument('--cand-scores', default=None, help='tree=score: default results/tree_scores_<dataset>.json')
+    p.add_argument('--tree-dir', default=None, help='tree=how: the V1 Tree (default: tree_dir of the dataset config)')
+    p.add_argument('--embedding-device', choices=['auto', 'cpu', 'cuda'], default='auto',
+                   help='tree=how: device of the encoder that maps the latest windows to Tree states')
     p.add_argument('--shortlist', type=int, default=10, help='candidates listed best first in the tree mode')
     p.add_argument('--template', choices=['hist', 'paper'], default='hist',
                    help='hist: the item history is the primary evidence; paper: the latest WHAT is the anchor')
@@ -74,13 +83,48 @@ def parse_args(argv=None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def mode_prompt(mode: str, rec: dict, template: str) -> str:
+def mode_prompt(mode: str, rec: dict, template: str, kind: str = 'score', content_rule: bool = False) -> str:
     h, c = rec['history_items'], rec['candidate_items']
     if mode == 'native':
-        return build_rank_prompt(history_items=h, candidate_items=c, latest_behavior=None, predicted_transition=None)
+        return build_rank_prompt(history_items=h, candidate_items=c, latest_behavior=None, predicted_transition=None,
+                                 content_rule=content_rule)
+    if mode == 'tree' and kind == 'how':  # V1 Tree: predicted HOW next to the latest WHAT, frozen candidate order
+        return controlled_prompt(h, c, rec['latest_behavior'], rec['how'], content_rule=content_rule)
     if mode == 'tree':
         return ordered_shortlist_prompt(h, [c[i] for i in rec['shown']], rec['latest_behavior'], rec['how'], template)
     raise ValueError(f'Unknown mode {mode!r}')
+
+
+def how_tree_guidance(tree_dir: str, behaviors_by_user: dict, device: str) -> dict:
+    """tree=how: map every user's windows to the V1 Tree states (same text / rule as the Tree build), query the
+    deepest supported context and return user -> {how, state_id, probability, context}."""
+    from bt4rec.guidance.sources import how_only
+    from bt4rec.tree.query import ReverseBehaviorTree, latest_accepted_state_suffix
+    from bt4rec.tree.vocab import ClusterStateVocabulary
+    d = Path(tree_dir)
+    states_json = d / 'behavior_states.json'
+    for f in (states_json, d / 'behavior_state_embeddings.npy', d / 'behavior_tree.json'):
+        if not f.is_file():
+            raise FileNotFoundError(f'Missing V1 Tree file {f}: run bash scripts/02_comemtree.sh <dataset> tree')
+    aq = load_json(states_json).get('metadata', {}).get('cluster_quality', {}).get('assignment_quality', {})
+    vocab = ClusterStateVocabulary(states_json=str(states_json), state_embeddings_npy=str(d / 'behavior_state_embeddings.npy'),
+                                   embedding_model=None, embedding_device=device, embedding_batch_size=128,
+                                   cluster_text_field=None, min_similarity=None, min_margin=None,
+                                   respect_mapping_filter=not bool(aq.get('keep_ambiguous_assignments', False)))
+    try:
+        mapped = vocab.map_users(behaviors_by_user)
+        tree = ReverseBehaviorTree(str(d / 'behavior_tree.json'), vocab)
+        out = {}
+        for uid in behaviors_by_user:
+            suffix = latest_accepted_state_suffix(mapped.get(uid, []), collapse_consecutive=tree.collapse_consecutive_states)
+            pred = tree.query(suffix, top_next=1, max_query_order=0).get('predicted_next_states', [])
+            if not pred:
+                raise ValueError(f'{uid}: the Tree query yielded no next state')
+            out[uid] = {'how': how_only(pred[0]), 'state_id': pred[0].get('state_id'),
+                        'probability': pred[0].get('probability'), 'context': suffix}
+        return out
+    finally:
+        vocab.release_encoder()
 
 
 def main(argv=None) -> None:
@@ -92,7 +136,11 @@ def main(argv=None) -> None:
         raise ValueError(f'--modes must be distinct values of {MODES}; got {modes}')
     set_seed(a.seed)
     hs = a.history_size or int(cfg.get('history_size', 20))
-    pre = cfg.get('how_v2_dir') or f'precomputed/{ds}_how_v2'
+    pre = how_dir(cfg)
+    kind = tree_kind(cfg)
+    content_rule = bool(cfg.get('content_rule', False))
+    prompt_version = RANK_PROMPT_VERSION + ('_howtree' if kind == 'how' else '') + ('_content1' if content_rule else '')
+    tree_dir = a.tree_dir or cfg.get('tree_dir') or f'trees/{ds}'
     behaviors_path = a.precomputed_behaviors or f'{pre}/test_shared.jsonl'
     items = normalize_items(load_json(f'{a.data_root}/{ds}/items.json'))
     sequences = {str(k): v for k, v in load_json(f'{a.data_root}/{ds}/user_sequences.json').items()}
@@ -104,16 +152,19 @@ def main(argv=None) -> None:
     test_cache, scores = {}, {}
     if use_tree:
         test_cache = load_precomputed_behaviors(behaviors_path)
-        lacking = [u for u in users if u not in test_cache or not H.steps_of(test_cache[u]['generated_behaviors'][-1])]
+        has_memory = ((lambda b: bool(b) and bool(b[-1].get('trajectory_signature'))) if kind == 'how'
+                      else (lambda b: bool(b) and bool(H.steps_of(b[-1]))))
+        lacking = [u for u in users if u not in test_cache or not has_memory(test_cache[u]['generated_behaviors'])]
         if lacking:
-            raise ValueError(f'{len(lacking)} users have no HOW v2 memory in {behaviors_path} (first={lacking[:3]}): '
-                             'run python -m bt4rec.cli.precompute')
-        path = a.cand_scores or f'results/tree_scores_{ds}.json'
-        scores = load_json(path)['users']
-        missing = [u for u in users if u not in scores]
-        if missing:
-            raise ValueError(f'{len(missing)} users have no candidate scores in {path} (first={missing[:3]}): '
-                             'run python -m bt4rec.cli.score_tree')
+            raise ValueError(f'{len(lacking)} users have no behaviour memory in {behaviors_path} '
+                             f'(first={lacking[:3]}): run python -m bt4rec.cli.precompute')
+        if kind == 'score':
+            path = a.cand_scores or f'results/tree_scores_{ds}.json'
+            scores = load_json(path)['users']
+            missing = [u for u in users if u not in scores]
+            if missing:
+                raise ValueError(f'{len(missing)} users have no candidate scores in {path} (first={missing[:3]}): '
+                                 'run python -m bt4rec.cli.score_tree')
 
     stamp = datetime.now(ZoneInfo('Australia/Sydney')).strftime('%Y%m%d_%H%M%S')
     run_dir = Path(a.run_dir) if a.run_dir else Path(a.output_root) / f'{ds}_{len(users)}_{stamp}'
@@ -124,16 +175,27 @@ def main(argv=None) -> None:
     manifest = run_dir / 'run_manifest.json'
     if a.resume and manifest.is_file():
         old = load_json(manifest)['config']
-        keep = ('modes', 'shortlist', 'template', 'cand_scores', 'precomputed_behaviors', 'history_size', 'model')
+        keep = ('modes', 'shortlist', 'template', 'cand_scores', 'tree_dir', 'precomputed_behaviors', 'history_size',
+                'model')
         if any(old.get(k) != config.get(k) for k in keep):
             raise ValueError('Cannot resume: the configuration changed')
     else:
         dump_json(manifest, {'config': config, 'created_at_sydney': stamp, 'users': len(users),
+                             'tree': kind, 'tree_dir': tree_dir if use_tree and kind == 'how' else None,
+                             'content_rule': content_rule, 'rank_prompt_version': prompt_version,
                              'precomputed_behaviors': behaviors_path if use_tree else None})
     path = run_dir / 'rankings.jsonl'
-    done = processed_users_from_jsonl(path, SCHEMA_VERSION, RANK_PROMPT_VERSION) if a.resume else set()
+    done = processed_users_from_jsonl(path, SCHEMA_VERSION, prompt_version) if a.resume else set()
     pending = [u for u in users if u not in done]
-    print(f'[RUN] {run_dir} | users={len(users)} pending={len(pending)} modes={modes}', flush=True)
+    print(f'[RUN] {run_dir} | users={len(users)} pending={len(pending)} modes={modes} tree={kind} '
+          f'content_rule={content_rule}', flush=True)
+    guidance = {}
+    if use_tree and kind == 'how' and pending:
+        guidance = how_tree_guidance(tree_dir, {u: test_cache[u]['generated_behaviors'] for u in pending},
+                                     a.embedding_device)
+        depth = Counter(len(g['context']) for g in guidance.values())
+        print(f'[TREE] {tree_dir}: next-state predictions for {len(guidance)} users; context lengths {dict(sorted(depth.items()))}',
+              flush=True)
 
     prepared = []
     for uid in tqdm(pending, desc='Prepare prompts', unit='user'):
@@ -145,7 +207,11 @@ def main(argv=None) -> None:
         hist = [get_item_info(x, items) for x in hids]
         rec = {'user_id': uid, 'candidate_ids': cand_ids, 'targets': targets, 'history_items': hist,
                'candidate_items': [get_item_info(x, items) for x in cand_ids]}
-        if use_tree:
+        if use_tree and kind == 'how':
+            rec['latest_behavior'] = latest_behavior_view(test_cache[uid]['generated_behaviors'])
+            rec['how'] = guidance[uid]['how']
+            rec['tree_state'] = {k: guidance[uid][k] for k in ('state_id', 'probability', 'context')}
+        elif use_tree:
             behaviors = test_cache[uid]['generated_behaviors']
             cs = scores[uid]
             if [str(x) for x in cs['cands']] != [str(x) for x in cand_ids]:
@@ -154,7 +220,7 @@ def main(argv=None) -> None:
             rec['how'] = H.render_personal(H.steps_of(behaviors[-1]), hids, [str(x.get('title', '')) for x in hist])
             rec['score'] = cs['tree']
             rec['shown'] = sorted(range(len(cs['tree'])), key=lambda i: (-cs['tree'][i], i))[:a.shortlist]
-        rec['prompts'] = {m: mode_prompt(m, rec, a.template) for m in modes}
+        rec['prompts'] = {m: mode_prompt(m, rec, a.template, kind, content_rule) for m in modes}
         prepared.append(rec)
     if not prepared:
         print('[RESUME] no pending users', flush=True)
@@ -181,15 +247,16 @@ def main(argv=None) -> None:
     ranked = {}
     for m in modes:
         print(f'[RANK] {m}: {len(prepared)} users; batch={a.llm_batch_size}', flush=True)
+        shortlist = m == 'tree' and kind == 'score'
         jobs = [{'prebuilt_prompt': r['prompts'][m],
-                 'candidate_items': ([r['candidate_items'][i] for i in r['shown']] if m == 'tree'
+                 'candidate_items': ([r['candidate_items'][i] for i in r['shown']] if shortlist
                                      else r['candidate_items'])} for r in prepared]
         ranked[m] = ranker.rank_jobs(jobs, batch_size=a.llm_batch_size, call_type=m, max_retries=0)
     for i, rec in enumerate(prepared):
         ranks = {}
         for m in modes:
             ordered, meta = ranked[m][i]
-            if m == 'tree':
+            if m == 'tree' and kind == 'score':
                 # the LLM's order over the shortlist, then the remaining candidates by the tree score
                 sub = [rec['candidate_ids'][j] for j in rec['shown']]
                 head = list(dict.fromkeys(sub[k - 1] for k in (meta.get('parsed_candidate_order_1based') or [])
@@ -199,11 +266,12 @@ def main(argv=None) -> None:
                 ordered = head + [rec['candidate_ids'][j] for j in rest]
                 meta = {**meta, 'fill': 'tree_score_order', 'shown': len(sub), 'returned': len(head)}
             ranks[m] = {'ranked_item_ids': ordered, 'target_rank': target_rank(ordered, rec['targets'][0]), **meta}
-        append_jsonl(path, {'schema_version': SCHEMA_VERSION, 'rank_prompt_version': RANK_PROMPT_VERSION,
+        append_jsonl(path, {'schema_version': SCHEMA_VERSION, 'rank_prompt_version': prompt_version,
                             'user_id': rec['user_id'], 'ground_truth_item_ids': rec['targets'],
                             'candidate_item_ids': rec['candidate_ids'], 'history_items': rec['history_items'],
-                            'latest_observed_behavior': rec.get('latest_behavior'), 'how_v2': rec.get('how'),
-                            'tree_shortlist': rec.get('shown'), 'rankings': ranks})
+                            'latest_observed_behavior': rec.get('latest_behavior'), 'how': rec.get('how'),
+                            'tree_state': rec.get('tree_state'), 'tree_shortlist': rec.get('shown'),
+                            'rankings': ranks})
 
     rows = [r for r in read_jsonl(path) if r.get('schema_version') == SCHEMA_VERSION]
     counts = Counter(str(r['user_id']) for r in rows)
@@ -211,8 +279,11 @@ def main(argv=None) -> None:
         raise ValueError(f'Unexpected completed cohort: users={len(counts)}, expected={len(users)}')
     metric_all = {m: aggregate_mode(rows, m, False) for m in modes}
     both = set(modes) == set(MODES)
-    summary = {'schema_version': SCHEMA_VERSION, 'rank_prompt_version': RANK_PROMPT_VERSION, 'dataset': ds,
-               'modes': modes, 'num_users': len(users), 'template': a.template, 'shortlist': a.shortlist,
+    summary = {'schema_version': SCHEMA_VERSION, 'rank_prompt_version': prompt_version, 'dataset': ds,
+               'modes': modes, 'num_users': len(users), 'tree': kind, 'content_rule': content_rule,
+               'template': a.template if kind == 'score' else 'paper',
+               'shortlist': a.shortlist if kind == 'score' else None,
+               'tree_dir': tree_dir if kind == 'how' else None,
                'metrics': metric_all, 'metrics_complete_only': {m: aggregate_mode(rows, m, True) for m in modes},
                'tree_minus_native': metric_gain(metric_all['tree'], metric_all['native']) if both else None,
                'paired_bootstrap_tree_vs_native': (paired_bootstrap(rows, 'tree', 'native',

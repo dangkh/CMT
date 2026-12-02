@@ -1,1 +1,1 @@
-"""Behaviour extraction: windows, HOW v2 prompt and parsing (how_v2), Gemma batching (gemma), record packing."""
+"""Behaviour extraction: windows, prompts and parsing (how_v2; Books: how_books), Gemma batching (gemma), record packing."""

@@ -1,10 +1,12 @@
-"""HOW v2 behaviour memories (train-only windows, no validation; one Gemma call per window).
+"""Behaviour memories (train-only windows, no validation; one Gemma call per window).
 
 The last --history-size train items of every user are cut into non-overlapping windows of --window-size items;
-each window is described by Gemma-3-4B-it (bt4rec.behavior.how_v2), with the user's earlier history shown as
-reference. The held-out test item is never read.
+each window is described by Gemma-3-4B-it with the user's earlier history shown as reference. The held-out test
+item is never read. --how (default: `how` of configs/datasets/<dataset>.yaml) selects the memory:
+    v2     HOW v2 (bt4rec.behavior.how_v2): per-item continued / opened aspects    (CDs, Video_Games)
+    books  HOW ctx (bt4rec.behavior.how_books): WHAT + four slots -> V1 labels      (Books)
 
-Outputs (default <output-dir> = how_v2_dir of configs/datasets/<dataset>.yaml):
+Outputs (default <output-dir> = how_dir / how_v2_dir of configs/datasets/<dataset>.yaml):
     <output-dir>/train_shared.jsonl   one memory per window (states and the collaborative tree)
     <output-dir>/test_shared.jsonl    the memories of each user (ranking)
     <output-dir>/shared_windows.cache.jsonl   resumable cache (written after every batch)
@@ -32,7 +34,7 @@ from bt4rec.behavior.windows import (
     window_key,
 )
 from bt4rec.common.io import load_json, write_jsonl_atomic
-from bt4rec.config import load_dataset_config
+from bt4rec.config import how_dir, how_kind, load_dataset_config
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -59,13 +61,17 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="i/n: infer only the pending windows with md5(window key) %% n == i into "
                         "<cache>.shard<i>of<n>.jsonl and stop (run n shards in parallel). A final run WITHOUT "
                         "--shard reads every shard cache in the output dir and writes train/test.")
+    p.add_argument("--how", choices=["v2", "books"], default=None,
+                   help="behaviour memory (default: `how` of the dataset config, else v2)")
     p.add_argument("--recent-behaviors", type=int, default=5)
     p.add_argument("--plan-only", action="store_true", help="Audit input and cache reuse; no LLM/GPU needed")
     p.add_argument("--max-attempts", type=int, default=be.DEFAULTS["max_attempts"], help=argparse.SUPPRESS)
     p.add_argument("--overwrite", action="store_true", help="Atomically replace existing finished train/test outputs")
     p.add_argument("--model-name", default=be.DEFAULTS["model_name"])
-    p.add_argument("--max-seq-length", type=int, default=be.DEFAULTS["max_seq_length"])
-    p.add_argument("--max-new-tokens", type=int, default=be.DEFAULTS["max_new_tokens"])
+    p.add_argument("--max-seq-length", type=int, default=None,
+                   help=f"default {be.DEFAULTS['max_seq_length']} (books: 4096)")
+    p.add_argument("--max-new-tokens", type=int, default=None,
+                   help=f"default {be.DEFAULTS['max_new_tokens']} (books: 384)")
     p.add_argument("--llm-batch-size", type=int, default=be.DEFAULTS["llm_batch_size"])
     p.add_argument("--load-in-4bit", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16"], default="auto")
@@ -91,7 +97,7 @@ def resolve_paths(args: argparse.Namespace, be) -> None:
     args.items = args.items or str(data_dir / args.items_file)
     if not args.output_dir:
         try:
-            args.output_dir = load_dataset_config(dataset).get("how_v2_dir")
+            args.output_dir = how_dir(load_dataset_config(dataset))
         except ValueError:
             args.output_dir = None
     output_dir = Path(args.output_dir) if args.output_dir else Path(args.output_root) / f"{dataset}_how_v2"
@@ -138,7 +144,17 @@ def main(argv=None) -> None:
     args = parse_args(argv)
     be = gemma
     args.backend = "gemma"
-    print(f"[PROMPT] behaviour extraction prompt version = {be.PROMPT_VERSION}", flush=True)
+    if args.how is None:
+        try:
+            args.how = how_kind(load_dataset_config(args.dataset)) if args.dataset else "v2"
+        except ValueError:
+            args.how = "v2"
+    be.use_how(args.how)
+    defaults = {**be.DEFAULTS, **(be.HOW.DEFAULTS if hasattr(be.HOW, "DEFAULTS") else {})}
+    args.max_seq_length = args.max_seq_length or defaults["max_seq_length"]
+    args.max_new_tokens = args.max_new_tokens or defaults["max_new_tokens"]
+    print(f"[PROMPT] behaviour memory = {args.how}; prompt version = {be.PROMPT_VERSION}; "
+          f"max_seq_length={args.max_seq_length} max_new_tokens={args.max_new_tokens}", flush=True)
     resolve_paths(args, be)
     shard = None
     if args.shard:
@@ -227,9 +243,10 @@ def main(argv=None) -> None:
         tr = as_ids(sequences[uid].get("train"))
         first = max(0, len(tr) - args.history_size) if args.history_size > 0 else 0
         ctx[uid] = valid_history(items, tr, first, len(tr))
-    how_v2.configure(items, args.dataset, ctx)
-    print(f"[HOW v2] kind={how_v2.kind_of(args.dataset)} aspects={list(how_v2.ASPECTS[how_v2.kind_of(args.dataset)])}",
-          flush=True)
+    be.HOW.configure(items, args.dataset, ctx)
+    if be.HOW is how_v2:
+        print(f"[HOW v2] kind={how_v2.kind_of(args.dataset)} aspects={list(how_v2.ASPECTS[how_v2.kind_of(args.dataset)])}",
+              flush=True)
 
     if ignored_validation_items:
         print(f"[WARN] Ignoring {ignored_validation_items} validation interactions present in input; this protocol uses train only.", flush=True)

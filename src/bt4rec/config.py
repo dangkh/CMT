@@ -22,3 +22,18 @@ def load_dataset_config(name: str, root: Path = CONFIG_ROOT) -> Dict[str, Any]:
         if key in names:
             return cfg
     raise ValueError(f"Unknown dataset {name!r}; add configs/datasets/<name>.yaml")
+
+
+def how_kind(cfg: Dict[str, Any]) -> str:
+    """Behaviour memory of the dataset: "v2" (HOW v2, default) or "books" (bt4rec.behavior.how_books)."""
+    return str(cfg.get("how", "v2"))
+
+
+def how_dir(cfg: Dict[str, Any]) -> str:
+    """Folder of the behaviour memories (train_shared.jsonl / test_shared.jsonl)."""
+    return str(cfg.get("how_dir") or cfg.get("how_v2_dir") or f"precomputed/{cfg['dataset']}_how_v2")
+
+
+def tree_kind(cfg: Dict[str, Any]) -> str:
+    """"score" (CoMemTree v2: candidate scores, ordered shortlist) or "how" (V1 Tree: predicted HOW in the prompt)."""
+    return str(cfg.get("tree", "score"))
