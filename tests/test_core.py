@@ -346,6 +346,12 @@ class BooksHowTest(unittest.TestCase):
                 self.assertEqual(summary["tree"], "how")
                 self.assertTrue(summary["rank_prompt_version"].endswith("_howtree_content1"))
                 self.assertTrue(summary["metrics"]["tree"] and summary["paired_bootstrap_tree_vs_native"])
+                # the V1 Tree on another dataset, without the content rule (CLI overrides of the config)
+                run.main(["--dataset", "Books", "--modes", "tree", "--run-dir", "rc", "--max-users", "5",
+                          "--embedding-device", "cpu", "--no-content-rule", "--tree-max-order", "2"])
+                s2 = json.loads(Path("rc/summary.json").read_text())
+                self.assertTrue(s2["rank_prompt_version"].endswith("_howtree"))
+                self.assertNotIn("CONTENT MATCH", Path("rc/prompt_example.txt").read_text())
             finally:
                 run.RANKER_FACTORY = None
                 V.QwenEncoder, E.encode_qwen, sys.argv = old_enc, old_q, old_argv

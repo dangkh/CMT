@@ -59,6 +59,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help='default: <how_dir of the dataset config>/test_shared.jsonl')
     p.add_argument('--cand-scores', default=None, help='tree=score: default results/tree_scores_<dataset>.json')
     p.add_argument('--tree-dir', default=None, help='tree=how: the V1 Tree (default: tree_dir of the dataset config)')
+    p.add_argument('--tree-kind', choices=['score', 'how'], default=None,
+                   help='override `tree` of the dataset config (e.g. how = the V1 Tree on CDs / Video_Games)')
+    p.add_argument('--content-rule', action=argparse.BooleanOptionalAction, default=None,
+                   help='override `content_rule` of the dataset config')
+    p.add_argument('--tree-max-order', type=int, default=0,
+                   help='tree=how: longest context used by the V1 Tree query (0 = the Tree max order)')
     p.add_argument('--embedding-device', choices=['auto', 'cpu', 'cuda'], default='auto',
                    help='tree=how: device of the encoder that maps the latest windows to Tree states')
     p.add_argument('--shortlist', type=int, default=10, help='candidates listed best first in the tree mode')
@@ -95,7 +101,7 @@ def mode_prompt(mode: str, rec: dict, template: str, kind: str = 'score', conten
     raise ValueError(f'Unknown mode {mode!r}')
 
 
-def how_tree_guidance(tree_dir: str, behaviors_by_user: dict, device: str) -> dict:
+def how_tree_guidance(tree_dir: str, behaviors_by_user: dict, device: str, max_order: int = 0) -> dict:
     """tree=how: map every user's windows to the V1 Tree states (same text / rule as the Tree build), query the
     deepest supported context and return user -> {how, state_id, probability, context}."""
     from bt4rec.guidance.sources import how_only
@@ -117,7 +123,7 @@ def how_tree_guidance(tree_dir: str, behaviors_by_user: dict, device: str) -> di
         out = {}
         for uid in behaviors_by_user:
             suffix = latest_accepted_state_suffix(mapped.get(uid, []), collapse_consecutive=tree.collapse_consecutive_states)
-            pred = tree.query(suffix, top_next=1, max_query_order=0).get('predicted_next_states', [])
+            pred = tree.query(suffix, top_next=1, max_query_order=max_order).get('predicted_next_states', [])
             if not pred:
                 raise ValueError(f'{uid}: the Tree query yielded no next state')
             out[uid] = {'how': how_only(pred[0]), 'state_id': pred[0].get('state_id'),
@@ -137,8 +143,8 @@ def main(argv=None) -> None:
     set_seed(a.seed)
     hs = a.history_size or int(cfg.get('history_size', 20))
     pre = how_dir(cfg)
-    kind = tree_kind(cfg)
-    content_rule = bool(cfg.get('content_rule', False))
+    kind = a.tree_kind or tree_kind(cfg)
+    content_rule = bool(cfg.get('content_rule', False)) if a.content_rule is None else a.content_rule
     prompt_version = RANK_PROMPT_VERSION + ('_howtree' if kind == 'how' else '') + ('_content1' if content_rule else '')
     tree_dir = a.tree_dir or cfg.get('tree_dir') or f'trees/{ds}'
     behaviors_path = a.precomputed_behaviors or f'{pre}/test_shared.jsonl'
@@ -175,8 +181,8 @@ def main(argv=None) -> None:
     manifest = run_dir / 'run_manifest.json'
     if a.resume and manifest.is_file():
         old = load_json(manifest)['config']
-        keep = ('modes', 'shortlist', 'template', 'cand_scores', 'tree_dir', 'precomputed_behaviors', 'history_size',
-                'model')
+        keep = ('modes', 'shortlist', 'template', 'cand_scores', 'tree_dir', 'tree_kind', 'content_rule',
+                'tree_max_order', 'precomputed_behaviors', 'history_size', 'model')
         if any(old.get(k) != config.get(k) for k in keep):
             raise ValueError('Cannot resume: the configuration changed')
     else:
@@ -192,7 +198,7 @@ def main(argv=None) -> None:
     guidance = {}
     if use_tree and kind == 'how' and pending:
         guidance = how_tree_guidance(tree_dir, {u: test_cache[u]['generated_behaviors'] for u in pending},
-                                     a.embedding_device)
+                                     a.embedding_device, a.tree_max_order)
         depth = Counter(len(g['context']) for g in guidance.values())
         print(f'[TREE] {tree_dir}: next-state predictions for {len(guidance)} users; context lengths {dict(sorted(depth.items()))}',
               flush=True)
