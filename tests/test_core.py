@@ -54,7 +54,7 @@ class ConfigTest(unittest.TestCase):
             for key in ("dataset", "history_size", "window_size", "eval_users", "candidate_file"):
                 self.assertIn(key, cfg, p.name)
             self.assertTrue(cfg.get("how_dir") or cfg.get("how_v2_dir"), p.name)
-            self.assertIn(cfg.get("how", "v2"), ("v2", "books"), p.name)
+            self.assertIn(cfg.get("how", "v2"), ("v2", "ctx"), p.name)
             self.assertIn(cfg.get("tree", "score"), ("score", "how"), p.name)
 
 
@@ -212,10 +212,10 @@ class HowV2Test(unittest.TestCase):
 
 
 class BooksHowTest(unittest.TestCase):
-    """Books: HOW ctx memories (bt4rec.behavior.how_books) + V1 Tree + content-rule template."""
+    """HOW ctx memories (bt4rec.behavior.how_ctx) + V1 Tree + content-rule template (Books; CDs / Video_Games)."""
 
     def test_slots_labels_and_fallback(self):
-        from bt4rec.behavior import how_books as B
+        from bt4rec.behavior import how_ctx as B
         from bt4rec.behavior.windows import Window
         s = B.slots("history: <related>; topic: same; series: none; side: non-fiction")
         self.assertEqual(B.signature(s), "history: related; topic: same; series: none; side: nonfiction")
@@ -235,12 +235,39 @@ class BooksHowTest(unittest.TestCase):
         self.assertFalse(bad["parse_ok"])
         self.assertEqual(bad["mechanism"], "unknown")
 
+    def test_domains(self):
+        from bt4rec.behavior import how_ctx as B
+        from bt4rec.behavior.windows import Window
+        w = Window("u", [{"item_id": "a", "item_name": "Halo 3", "item_category": "Video Games > Xbox 360",
+                          "action_type": "purchase"}], [0])
+        for ds, side, head in (("Video_Games", "accessory", "video-game"), ("CDs", "compilation", "music"),
+                               ("Books", "fiction", "reading")):
+            B.configure({}, ds, {})
+            p = B.build_prompt(w)[0]
+            self.assertIn(head, p.split("\n")[0])
+            self.assertIn(f"side: <{'|'.join(B.slot_values()['side'])}>", p)
+            r = B.record_fields(w, json.dumps({"recommendation_behavior": "x", "trajectory_signature":
+                                               f"history: none; topic: same; series: same; side: {side}"}))
+            self.assertTrue(r["parse_ok"], (ds, r))
+            self.assertEqual(r["mechanism"], "collection expansion")
+        self.assertEqual(B.labels(B.slots("history: same; topic: same; series: same; side: album", "music"),
+                                  ["a", "b"], "music")[1], "same creator")
+        B.configure({}, "Books", {})
+
     def test_gemma_use_how(self):
         from bt4rec.behavior import gemma
         try:
-            gemma.use_how("books")
+            gemma.use_how("ctx", "Books")
             self.assertTrue(gemma.PROMPT_VERSION.endswith("_books_ctx_v3c_ctx1"))
             self.assertEqual(gemma.ACCEPTED_VERSIONS, (gemma.PROMPT_VERSION,))
+            gemma.use_how("books", "Books")   # old name
+            self.assertTrue(gemma.PROMPT_VERSION.endswith("_books_ctx_v3c_ctx1"))
+            gemma.use_how("ctx", "Video_Games")
+            self.assertTrue(gemma.PROMPT_VERSION.endswith("_games_ctx_v1_ctx1"))
+            gemma.use_how("ctx", "CDs")
+            self.assertTrue(gemma.PROMPT_VERSION.endswith("_music_ctx_v1_ctx1"))
+            with self.assertRaises(ValueError):
+                gemma.use_how("ctx", "ML")
         finally:
             gemma.use_how("v2")
         self.assertTrue(gemma.PROMPT_VERSION.endswith("_how_v2"))
@@ -272,7 +299,7 @@ class BooksHowTest(unittest.TestCase):
 
         import bt4rec.tree.embeddings as E
         import bt4rec.tree.vocab as V
-        from bt4rec.behavior import how_books as B
+        from bt4rec.behavior import how_ctx as B
         from bt4rec.behavior.windows import make_train_windows, valid_history
         from bt4rec.cli import build_tree, run
         from bt4rec.ranking.parse import sanitize_ranking

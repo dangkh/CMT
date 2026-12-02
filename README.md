@@ -13,7 +13,7 @@ Collaborative behaviour memory for LLM-based sequential recommendation.
 
 Two settings share these steps; `configs/datasets/<dataset>.yaml` selects one (`how` and `tree`):
 
-| | CDs, Video_Games (`how: v2`, `tree: score`) | Books (`how: books`, `tree: how`) |
+| | CDs, Video_Games (`how: v2`, `tree: score`) | Books (`how: ctx`, `tree: how`) |
 |---|---|---|
 | HOW | per window item: the aspects (series, platform, genre, ...) it continues from earlier items and the aspects it opens | four slots per window (history / topic / series / side); mechanism / scope / direction derived from them in code |
 | Tree | states from content-free HOW vectors; every candidate is scored by how well it fits the predicted next states | V1 Tree (`configs/tree.yaml`): states from the HOW text, the tree predicts the next HOW |
@@ -83,7 +83,7 @@ the wrapper:
 
 ```bash
 python -m bt4rec.cli.prepare_protocol --dataset $DS --sizes 100,300,500,1000 --seed 42
-python -m bt4rec.cli.precompute --dataset $DS               # --how v2 | books (default from the config)
+python -m bt4rec.cli.precompute --dataset $DS               # --how v2 | ctx (default from the config)
 python -m bt4rec.cli.score_tree --dataset $DS               # CDs / Video_Games
 python -m bt4rec.cli.build_tree --input precomputed/Books_how_books/train_shared.jsonl \
     --output-dir trees/Books_how_books                       # Books (02_comemtree.sh tree passes configs/tree.yaml)
@@ -194,7 +194,7 @@ listed best first by collaborative memory and that this order is a strong prior 
 
 ### Books
 
-**Behaviour memory** (`bt4rec/behavior/how_books.py`, `--how books`). Same windows; the prompt shows the earlier
+**Behaviour memory** (`bt4rec/behavior/how_ctx.py`, `--how ctx`). Same windows; the prompt shows the earlier
 history as reference and the 3 window items, and asks for WHAT (a concrete reading preference: genre / topic,
 fiction or not, audience, series and volume, author when visible) and four slots, one value each, never
 "unknown":
@@ -223,6 +223,27 @@ distribution at JSD >= 0.05 from the parent) stores the next-state distribution.
 returns the most likely next state for the deepest supported context, and its HOW (mechanism, scope, signature)
 is shown as "ADDITIONAL BEHAVIOR GUIDANCE" next to the latest WHAT, with the 20 candidates in the frozen order.
 
+**The Books setting on CDs / Video_Games.** `how_ctx.py` also has a games and a music prompt with the same
+structure and the same slot -> label rules; only the WHAT evidence and the meaning of the slots change:
+
+| | Video_Games | CDs |
+|---|---|---|
+| WHAT | platform, franchise, item type (game / accessory / console / digital), genre | artist, genre / style, era, mood, release type |
+| history same | an earlier item has the same franchise, or the same platform and genre | an earlier item has the same artist or the same specific genre / style |
+| topic same | same platform and same kind of item | one genre / style |
+| series same | two window items of the same franchise | two window items by the same artist (or the same named series) |
+| side | game / accessory / digital / mixed | album / compilation / soundtrack / mixed |
+
+The configs keep CoMemTree v2 for these datasets; the Books setting is run with environment overrides, into
+`precomputed/<DS>_how_ctx/` and `trees/<DS>_how_ctx/`:
+
+```bash
+export HOW=ctx TREE=how CONTENT=1 DS=CDs                  # or Video_Games
+bash scripts/02_comemtree.sh $DS precompute               # (SHARD=i/n as above, then once more to merge)
+bash scripts/02_comemtree.sh $DS tree
+RUN_DIR=results/comemtree/${DS}_how_ctx bash scripts/02_comemtree.sh $DS main
+```
+
 ## Outputs
 
 - `results/tree_scores_<DS>.json` (CDs / Video_Games): per user, the 20 candidates and their tree scores; the chosen
@@ -245,7 +266,7 @@ scripts/            01_prepare_protocol.sh, 02_comemtree.sh (plan | precompute |
                     dataset_stats.py
 src/bt4rec/
   data/        frozen protocol, items, candidates, behaviour cache
-  behavior/    windows, behaviour prompts and parsing (how_v2.py; Books: how_books.py), Gemma batching (gemma.py)
+  behavior/    windows, behaviour prompts and parsing (how_v2.py; HOW ctx: how_ctx.py), Gemma batching (gemma.py)
   guidance/    item facts from metadata (attrs.py); HOW fields of a state (sources.py)
   tree/        CoMemTree v2 states / tree / candidate scores (comemtree.py); V1 Tree build, state mapping and
                query for Books (clustering, builder, memories, embeddings, vocab, assign, query, stats)

@@ -15,8 +15,14 @@
 #   main        ranking of the 1000 frozen eval users (GPU)                         -> results/comemtree/<run>/
 # Env: MODES (native,tree), SHORTLIST (10), TEMPLATE (hist|paper), HOW_DIR, SCORES, TREE_DIR, RUN_DIR,
 #      BATCH_SIZE (8), LLM_BATCH_SIZE (Gemma batch, 8), TEST_USERS (10), EXTRA_ARGS (appended to the python command).
+#      Overrides of the dataset config (e.g. the Books setting on CDs / Video_Games):
+#        HOW=v2|ctx   TREE=score|how   CONTENT=0|1  (content-match rule in the ranking template)
+#      HOW / TREE different from the config change the default folders to precomputed/<DS>_how_<HOW> and
+#      trees/<DS>_how_ctx, so the config's own outputs are never overwritten.
 source "$(dirname "$0")/_common.sh" "${1:-CDs}"
 STAGE="${2:-plan}"
+if [[ -n "${HOW:-}" && "$HOW" != "$HOW_KIND" ]]; then HOW_KIND="$HOW"; HOW_DIR_DEFAULT="precomputed/${DS}_how_${HOW}"; fi
+if [[ -n "${TREE:-}" && "$TREE" != "$TREE_KIND" ]]; then TREE_KIND="$TREE"; TREE_DIR_DEFAULT="trees/${DS}_how_ctx"; fi
 HOW_DIR="${HOW_DIR:-${HOW2_DIR:-$HOW_DIR_DEFAULT}}"
 SCORES="${SCORES:-results/tree_scores_${DS}.json}"
 TREE_DIR="${TREE_DIR:-$TREE_DIR_DEFAULT}"
@@ -28,6 +34,8 @@ rank=(--dataset "$DS" --data-root "$DATA_ROOT" --precomputed-behaviors "$HOW_DIR
       --modes "${MODES:-native,tree}" --history-size "$HIST" --user-ids-file "$EVAL_FILE"
       --candidate-file "$CAND_FILE" --llm-batch-size "${BATCH_SIZE:-8}" --seed "$SEED"
       --output-root "${OUTPUT_ROOT:-results/comemtree}")
+rank+=(--tree-kind "$TREE_KIND")
+[[ -z "${CONTENT:-}" ]] || { [[ "$CONTENT" == 1 ]] && rank+=(--content-rule) || rank+=(--no-content-rule); }
 if [[ "$TREE_KIND" == how ]]; then
   rank+=(--tree-dir "$TREE_DIR")
 else

@@ -8,7 +8,7 @@ eval_users: data/Books/protocol/eval_users_1000.json
 train_users: data/Books/protocol/train_users_1000.json
 candidate_file: data/Books/protocol/user_candidates_testpool1000_seed42.json
 # Books: HOW ctx memories + the V1 behaviour Tree; the tree's predicted HOW is shown in the prompt
-how: books                # bt4rec.behavior.how_books (WHAT + four slots -> V1 labels)
+how: ctx                  # bt4rec.behavior.how_ctx (WHAT + four slots -> V1 labels)
 how_dir: precomputed/Books_how_books          # behaviour memories (bt4rec.cli.precompute)
 tree: how                 # V1 Tree (bt4rec.cli.build_tree, configs/tree.yaml) -> predicted HOW in the prompt
 tree_dir: trees/Books_how_books

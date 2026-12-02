@@ -1,8 +1,8 @@
 """Gemma-3-4B-it extraction of the behaviour memories (one call per 3-item window).
 
 The window prompt and the parsing of the answer are in bt4rec.behavior.how_v2 (default) or
-bt4rec.behavior.how_books (Books, use_how("books")); this module loads the model, batches the windows,
-checkpoints every batch to a cache file and reads caches back.
+bt4rec.behavior.how_ctx (use_how("ctx", dataset): Books, Video_Games, CDs); this module loads the model, batches
+the windows, checkpoints every batch to a cache file and reads caches back.
 """
 import json
 import os
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from tqdm.auto import tqdm
 
-from bt4rec.behavior import how_books as _how_books
+from bt4rec.behavior import how_ctx as _how_ctx
 from bt4rec.behavior import how_v2 as _how_v2
 from bt4rec.behavior import records as _records
 from bt4rec.behavior.parsing import enforce_structural_consistency
@@ -25,17 +25,18 @@ ACCEPTED_VERSIONS = (PROMPT_VERSION, BASE_PROMPT_VERSION + "_threads_v1")
 HOW = _how_v2  # module with configure / build_prompt / record_fields
 
 
-def use_how(kind: str) -> None:
-    """Select the behaviour memory: "v2" (HOW v2) or "books" (HOW ctx of bt4rec.behavior.how_books)."""
+def use_how(kind: str, dataset: str = "Books") -> None:
+    """Select the behaviour memory: "v2" (HOW v2) or "ctx" (HOW ctx of bt4rec.behavior.how_ctx; "books" is
+    the old name). The HOW ctx prompt (and its version) depends on the dataset's domain."""
     global HOW, PROMPT_VERSION, ACCEPTED_VERSIONS
-    if kind == "books":
-        HOW, PROMPT_VERSION = _how_books, BASE_PROMPT_VERSION + _how_books.VERSION_SUFFIX
+    if kind in ("ctx", "books"):
+        HOW, PROMPT_VERSION = _how_ctx, BASE_PROMPT_VERSION + _how_ctx.version_suffix(dataset)
         ACCEPTED_VERSIONS = (PROMPT_VERSION,)
     elif kind == "v2":
         HOW, PROMPT_VERSION = _how_v2, BASE_PROMPT_VERSION + "_how_v2"
         ACCEPTED_VERSIONS = (PROMPT_VERSION, BASE_PROMPT_VERSION + "_threads_v1")
     else:
-        raise ValueError(f"Unknown behaviour memory {kind!r} (v2 | books)")
+        raise ValueError(f"Unknown behaviour memory {kind!r} (v2 | ctx)")
 
 
 class BatchedGemmaExtractor:

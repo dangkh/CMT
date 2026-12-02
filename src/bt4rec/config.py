@@ -25,8 +25,9 @@ def load_dataset_config(name: str, root: Path = CONFIG_ROOT) -> Dict[str, Any]:
 
 
 def how_kind(cfg: Dict[str, Any]) -> str:
-    """Behaviour memory of the dataset: "v2" (HOW v2, default) or "books" (bt4rec.behavior.how_books)."""
-    return str(cfg.get("how", "v2"))
+    """Behaviour memory of the dataset: "v2" (HOW v2, default) or "ctx" (bt4rec.behavior.how_ctx; "books" = old name)."""
+    k = str(cfg.get("how", "v2"))
+    return "ctx" if k == "books" else k
 
 
 def how_dir(cfg: Dict[str, Any]) -> str:

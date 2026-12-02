@@ -4,7 +4,8 @@ The last --history-size train items of every user are cut into non-overlapping w
 each window is described by Gemma-3-4B-it with the user's earlier history shown as reference. The held-out test
 item is never read. --how (default: `how` of configs/datasets/<dataset>.yaml) selects the memory:
     v2     HOW v2 (bt4rec.behavior.how_v2): per-item continued / opened aspects    (CDs, Video_Games)
-    books  HOW ctx (bt4rec.behavior.how_books): WHAT + four slots -> V1 labels      (Books)
+    ctx    HOW ctx (bt4rec.behavior.how_ctx): WHAT + four slots -> V1 labels        (Books; CDs / Video_Games
+           with their own slot meanings, for the V1 Tree)                           ("books" = old name)
 
 Outputs (default <output-dir> = how_dir / how_v2_dir of configs/datasets/<dataset>.yaml):
     <output-dir>/train_shared.jsonl   one memory per window (states and the collaborative tree)
@@ -61,7 +62,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="i/n: infer only the pending windows with md5(window key) %% n == i into "
                         "<cache>.shard<i>of<n>.jsonl and stop (run n shards in parallel). A final run WITHOUT "
                         "--shard reads every shard cache in the output dir and writes train/test.")
-    p.add_argument("--how", choices=["v2", "books"], default=None,
+    p.add_argument("--how", choices=["v2", "ctx", "books"], default=None,
                    help="behaviour memory (default: `how` of the dataset config, else v2)")
     p.add_argument("--recent-behaviors", type=int, default=5)
     p.add_argument("--plan-only", action="store_true", help="Audit input and cache reuse; no LLM/GPU needed")
@@ -69,9 +70,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--overwrite", action="store_true", help="Atomically replace existing finished train/test outputs")
     p.add_argument("--model-name", default=be.DEFAULTS["model_name"])
     p.add_argument("--max-seq-length", type=int, default=None,
-                   help=f"default {be.DEFAULTS['max_seq_length']} (books: 4096)")
+                   help=f"default {be.DEFAULTS['max_seq_length']} (ctx: 4096)")
     p.add_argument("--max-new-tokens", type=int, default=None,
-                   help=f"default {be.DEFAULTS['max_new_tokens']} (books: 384)")
+                   help=f"default {be.DEFAULTS['max_new_tokens']} (ctx: 384)")
     p.add_argument("--llm-batch-size", type=int, default=be.DEFAULTS["llm_batch_size"])
     p.add_argument("--load-in-4bit", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16"], default="auto")
@@ -149,7 +150,7 @@ def main(argv=None) -> None:
             args.how = how_kind(load_dataset_config(args.dataset)) if args.dataset else "v2"
         except ValueError:
             args.how = "v2"
-    be.use_how(args.how)
+    be.use_how(args.how, args.dataset)
     defaults = {**be.DEFAULTS, **(be.HOW.DEFAULTS if hasattr(be.HOW, "DEFAULTS") else {})}
     args.max_seq_length = args.max_seq_length or defaults["max_seq_length"]
     args.max_new_tokens = args.max_new_tokens or defaults["max_new_tokens"]
